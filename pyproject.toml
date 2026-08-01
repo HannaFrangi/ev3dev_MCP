@@ -1,0 +1,21 @@
+[project]
+name = "ev3-mcp"
+version = "0.1.0"
+description = "Host-side FastMCP stdio server that drives an EV3 brick over persistent SSH, plus a CLI chat client"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp[cli]>=1.8.0,<2",
+    "openai>=1.0.0",
+    "paramiko>=3.4.0",
+    "prompt-toolkit>=3.0.51",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+ev3-mcp = "ev3_mcp.server:main"
+ev3-chat = "ev3_chat.main:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
