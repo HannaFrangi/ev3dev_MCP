@@ -1,6 +1,6 @@
 # EV3 MCP Server
 
-Host-side [FastMCP](https://github.com/modelcontextprotocol/python-sdk) **stdio** server that any MCP client can use to drive a LEGO Mindstorms EV3 over Wi-Fi SSH. MCP stays on your Mac; only thin `ev3dev2` Python runs on the brick.
+Host-side [FastMCP](https://github.com/modelcontextprotocol/python-sdk) **stdio** server that any MCP client can use to drive a LEGO Mindstorms EV3 over Wi-Fi SSH. MCP stays on your Mac; only thin `ev3dev2` code runs on the brick (MicroPython by default).
 
 This repo also includes a **CLI chat client** that uses [Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers) (OpenAI-compatible) by default, spawns the local EV3 MCP server, and lets you type natural language like `move forward`.
 
@@ -17,7 +17,7 @@ ev3_mcp on Mac  ──persistent SSH──►  EV3 brick (ev3dev2 motors)
 
 - Python 3.10+
 - [uv](https://docs.astral.sh/uv/) (recommended)
-- EV3 running [ev3dev](https://www.ev3dev.org/) with `python3-ev3dev2`
+- EV3 running [ev3dev](https://www.ev3dev.org/) with `ev3dev2` (MicroPython preferred; `python3-ev3dev2` also works)
 - SSH reachability from the host (password auth by default)
 - For the chat CLI: a [Hugging Face](https://huggingface.co/settings/tokens) token with **Inference Providers** permission (or any OpenAI-compatible endpoint)
 
@@ -47,6 +47,7 @@ Never commit a real `.env`.
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `EV3_LEFT_MOTOR` / `EV3_RIGHT_MOTOR` | `B` / `C` | Tank drive ports |
+| `EV3_PYTHON_BIN` | `micropython` | Brick interpreter (`micropython` or `python3`) |
 | `EV3_DEFAULT_SPEED` / `EV3_MAX_SPEED` | `40` / `80` | Default and clamp for `speed_pct` |
 | `EV3_DEFAULT_DURATION` / `EV3_MAX_DURATION` | `1.0` / `5.0` | Default and clamp for `duration_s` |
 

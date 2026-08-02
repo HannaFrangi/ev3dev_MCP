@@ -1,9 +1,10 @@
 """Brick-side ev3dev2 helpers.
 
-This module is intended to run on the EV3 (python3-ev3dev2), not on the host.
-The host SSH runner embeds this source and appends a `run_action(...)` call.
+This module is intended to run on the EV3 (micropython or python3 + ev3dev2),
+not on the host. The host SSH runner embeds this source and appends a
+`run_action(...)` call. Prefer micropython on the brick for faster startup.
 
-Target: Python 3.5+ (ev3dev stretch ships 3.5.3). Avoid f-strings, PEP604
+Target: MicroPython / Python 3.5+ (ev3dev stretch). Avoid f-strings, PEP604
 unions, and `from __future__ import annotations`.
 """
 
@@ -49,19 +50,26 @@ def move_backward(left_port="B", right_port="C", speed_pct=40, duration_s=1.0):
     tank.on_for_seconds(SpeedPercent(speed_pct), SpeedPercent(-speed_pct), duration_s)
 
 
-def turn_left(left_port="B", right_port="C", speed_pct=40, duration_s=1.0):
-    from ev3dev2.motor import SpeedPercent
+def turn_left(motor_port="C", speed_pct=40, duration_s=1.0):
+    from ev3dev2.motor import SpeedPercent, MediumMotor
 
-    tank = _tank(left_port, right_port)
-    # Pivot / differential: left reverse, right forward
-    tank.on_for_seconds(SpeedPercent(-speed_pct), SpeedPercent(speed_pct), duration_s)
+    mapping = _ports()
+    port = motor_port.upper()
+    if port not in mapping:
+        raise ValueError("Invalid motor port: {!r}".format(motor_port))
+    motor = MediumMotor(mapping[port])
+    motor.on_for_seconds(SpeedPercent(-speed_pct), duration_s)
 
 
-def turn_right(left_port="B", right_port="C", speed_pct=40, duration_s=1.0):
-    from ev3dev2.motor import SpeedPercent
+def turn_right(motor_port="C", speed_pct=40, duration_s=1.0):
+    from ev3dev2.motor import SpeedPercent, MediumMotor
 
-    tank = _tank(left_port, right_port)
-    tank.on_for_seconds(SpeedPercent(speed_pct), SpeedPercent(-speed_pct), duration_s)
+    mapping = _ports()
+    port = motor_port.upper()
+    if port not in mapping:
+        raise ValueError("Invalid motor port: {!r}".format(motor_port))
+    motor = MediumMotor(mapping[port])
+    motor.on_for_seconds(SpeedPercent(speed_pct), duration_s)
 
 
 def stop(left_port="B", right_port="C"):
@@ -100,12 +108,41 @@ def move_medium_motor(motor_port="C", speed_pct=40, duration_s=1.0):
         raise ValueError("Invalid motor port: {!r}".format(motor_port))
 
     try:
-        motor = MediumMotor(motor_port)
+        motor = MediumMotor(mapping[port])
         motor.on_for_seconds(SpeedPercent(speed_pct), duration_s)
     except DeviceNotFound:
         print("Motor not found: {}".format(motor_port))
 
 
+def calibrate_motor_position(motor_port="C"):
+    """Reset the tacho encoder on a motor port so position reads as 0."""
+    import json
+
+    from ev3dev2 import DeviceNotFound
+    from ev3dev2.motor import Motor
+
+    mapping = _ports()
+    port = motor_port.upper()
+    if port not in mapping:
+        raise ValueError("Invalid motor port: {!r}".format(motor_port))
+
+    try:
+        motor = Motor(mapping[port])
+        before = motor.position
+        motor.position = 0
+        print(
+            json.dumps(
+                {
+                    "motor_port": port,
+                    "address": motor.address,
+                    "position_before": before,
+                    "position_after": motor.position,
+                },
+                sort_keys=True,
+            )
+        )
+    except DeviceNotFound:
+        print("Motor not found: {}".format(motor_port))
 
 
 def list_connected_devices():
@@ -146,6 +183,7 @@ _ACTIONS = {
     "beep": beep,
     "move_large_motor": move_large_motor,
     "move_medium_motor": move_medium_motor,
+    "calibrate_motor_position": calibrate_motor_position,
     "list_connected_devices": list_connected_devices,
 }
 

@@ -17,15 +17,30 @@ logger = logging.getLogger("ev3_mcp.ssh")
 
 DRIVE_SCRIPT_PATH = Path(__file__).resolve().parent / "robot_scripts" / "drive.py"
 
-# Decode base64 on the brick, then exec. Avoids shell quoting and locale encoding
-# issues when shipping multi-line Python over SSH (brick is often Python 3.5).
-_REMOTE_PYTHON_BOOTSTRAP = (
-    "python3 -c "
-    "'import base64,sys; exec(base64.b64decode(sys.stdin.read()).decode(\"utf-8\"))'"
-)
+
+def _remote_python_bootstrap(python_bin: str) -> str:
+    """Decode base64 on the brick, then exec.
+
+    Avoids shell quoting/locale issues when shipping multi-line source over SSH.
+    Defaults to micropython (faster load than CPython on EV3; same ev3dev2 API).
+    """
+    return (
+        f"{python_bin} -c "
+        "'import base64,sys; exec(base64.b64decode(sys.stdin.read()).decode(\"utf-8\"))'"
+    )
+
 
 # Drive tools that must serialize on the brick
-DRIVE_ACTIONS = frozenset({"move_forward", "move_backward", "turn_left", "turn_right"})
+DRIVE_ACTIONS = frozenset(
+    {
+        "move_forward",
+        "move_backward",
+        "turn_left",
+        "turn_right",
+        "move_large_motor",
+        "move_medium_motor",
+    }
+)
 
 
 class RobotBusyError(RuntimeError):
@@ -181,11 +196,14 @@ class SSHRunner:
 
     # --- remote execution -------------------------------------------------
 
+    def _bootstrap(self) -> str:
+        return _remote_python_bootstrap(self.settings.python_bin)
+
     def _load_drive_source(self) -> str:
         return DRIVE_SCRIPT_PATH.read_text(encoding="utf-8")
 
     def build_remote_python(self, action: str, params: dict[str, Any]) -> str:
-        """Build the full Python source that would run on the brick."""
+        """Build the full Python/MicroPython source that would run on the brick."""
         source = self._load_drive_source()
         # Append dispatch; params must be a literal-safe dict
         invoke = (
@@ -202,7 +220,7 @@ class SSHRunner:
         assert self._client is not None
         payload = self._encode_remote_payload(code)
         stdin, stdout, stderr = self._client.exec_command(
-            _REMOTE_PYTHON_BOOTSTRAP,
+            self._bootstrap(),
             timeout=60,
         )
         stdin.write(payload)
@@ -227,7 +245,7 @@ class SSHRunner:
                 raise
 
         if exit_status != 0:
-            self._last_error = err.strip() or f"remote python exited {exit_status}"
+            self._last_error = err.strip() or f"remote {self.settings.python_bin} exited {exit_status}"
             return {
                 "ok": False,
                 "dry_run": False,
@@ -256,8 +274,9 @@ class SSHRunner:
         """Run a named drive.py action on the brick (or dry-run)."""
         params = dict(params or {})
         code = self.build_remote_python(action, params)
+        bootstrap = self._bootstrap()
         would_send = (
-            f"{_REMOTE_PYTHON_BOOTSTRAP}  # stdin: base64({len(code)} bytes source)\n"
+            f"{bootstrap}  # stdin: base64({len(code)} bytes source)\n"
             f"# decoded source begins\n{code}"
         )
 
@@ -324,6 +343,7 @@ class SSHRunner:
             "auth_mode": auth_mode,
             "password_configured": bool(self.settings.password),
             "ssh_key_path": str(self.settings.ssh_key_path),
+            "python_bin": self.settings.python_bin,
             "left_motor": self.settings.left_motor,
             "right_motor": self.settings.right_motor,
             "default_speed": self.settings.default_speed,

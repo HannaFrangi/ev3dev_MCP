@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from ev3_mcp.ssh_runner import RobotBusyError, get_runner
 
@@ -15,6 +15,44 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 logger = logging.getLogger("ev3_mcp")
 
 mcp = FastMCP("EV3MCP", log_level="ERROR")
+
+SequenceAction = Literal[
+    "move_forward",
+    "move_backward",
+    "turn_left",
+    "turn_right",
+    "move_large_motor",
+    "move_medium_motor",
+    "calibrate_motor_position",
+    "stop",
+    "beep",
+]
+
+_TANK_ACTIONS = frozenset({"move_forward", "move_backward"})
+_SINGLE_MOTOR_ACTIONS = frozenset(
+    {"turn_left", "turn_right", "move_large_motor", "move_medium_motor"}
+)
+
+
+class SequenceStep(BaseModel):
+    action: SequenceAction = Field(
+        description=(
+            "Action to run: move_forward, move_backward, turn_left, turn_right, "
+            "move_large_motor, move_medium_motor, calibrate_motor_position, stop, beep"
+        ),
+    )
+    duration_s: float | None = Field(
+        default=None,
+        description="Seconds for timed motion (clamped). Omit for stop/beep/calibrate.",
+    )
+    speed_pct: int | None = Field(
+        default=None,
+        description="Speed percent for motion actions (clamped). Omit when not needed.",
+    )
+    motor_port: str | None = Field(
+        default=None,
+        description="Port A–D for single-motor actions. Defaults to C when needed.",
+    )
 
 
 def _motion_params(
@@ -30,12 +68,52 @@ def _motion_params(
     }
 
 
+def _single_motor_params(
+    motor_port: str | None,
+    speed_pct: float | int | None,
+    duration_s: float | None,
+    *,
+    default_port: str = "C",
+) -> dict[str, Any]:
+    settings = get_runner().settings
+    port = (motor_port or default_port).strip().upper()
+    if port not in {"A", "B", "C", "D"}:
+        raise ValueError(f"Invalid motor port: {motor_port!r}")
+    return {
+        "motor_port": port,
+        "speed_pct": settings.clamp_speed(speed_pct),
+        "duration_s": settings.clamp_duration(duration_s),
+    }
+
+
 def _stop_params() -> dict[str, Any]:
     settings = get_runner().settings
     return {
         "left_port": settings.left_motor,
         "right_port": settings.right_motor,
     }
+
+
+def _params_for_step(step: SequenceStep) -> tuple[dict[str, Any], bool]:
+    """Return (params, bypass_lock) for a sequence step."""
+    action = step.action
+    if action in _TANK_ACTIONS:
+        return _motion_params(step.speed_pct, step.duration_s), False
+    if action in _SINGLE_MOTOR_ACTIONS:
+        return (
+            _single_motor_params(step.motor_port, step.speed_pct, step.duration_s),
+            False,
+        )
+    if action == "calibrate_motor_position":
+        port = (step.motor_port or "C").strip().upper()
+        if port not in {"A", "B", "C", "D"}:
+            raise ValueError(f"Invalid motor port: {step.motor_port!r}")
+        return {"motor_port": port}, False
+    if action == "stop":
+        return _stop_params(), True
+    if action == "beep":
+        return {}, False
+    raise ValueError(f"Unsupported sequence action: {action!r}")
 
 
 def _run_drive(action: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -48,6 +126,22 @@ def _run_drive(action: str, params: dict[str, Any]) -> dict[str, Any]:
             "busy": True,
             "dry_run": runner.settings.dry_run,
             "action": action,
+            "params": params,
+            "error": str(exc),
+        }
+
+
+def _run_step(step: SequenceStep) -> dict[str, Any]:
+    params, bypass_lock = _params_for_step(step)
+    runner = get_runner()
+    try:
+        return runner.run_action(step.action, params, bypass_lock=bypass_lock)
+    except RobotBusyError as exc:
+        return {
+            "ok": False,
+            "busy": True,
+            "dry_run": runner.settings.dry_run,
+            "action": step.action,
             "params": params,
             "error": str(exc),
         }
@@ -71,6 +165,61 @@ def move_forward(
 
 
 @mcp.tool(
+    name="run_sequence",
+    description=(
+        "Run multiple EV3 actions in order as one plan. Prefer this for complex tasks "
+        "with several steps (e.g. move, turn, move, stop, beep). "
+        "Each step waits for the previous one to finish."
+    ),
+)
+def run_sequence(
+    steps: list[SequenceStep] = Field(
+        description=(
+            "Ordered list of steps. Example: "
+            '[{"action":"move_forward","duration_s":10,"speed_pct":30},'
+            '{"action":"turn_left"},'
+            '{"action":"move_forward","duration_s":3},'
+            '{"action":"stop"},{"action":"beep"}]'
+        ),
+    ),
+    stop_on_error: bool = Field(
+        default=True,
+        description="If true, abort the remaining steps when one fails.",
+    ),
+) -> dict[str, Any]:
+    if not steps:
+        return {"ok": False, "error": "steps must be a non-empty list", "results": []}
+
+    results: list[dict[str, Any]] = []
+    for index, step in enumerate(steps):
+        try:
+            result = _run_step(step)
+        except ValueError as exc:
+            result = {
+                "ok": False,
+                "action": step.action,
+                "error": str(exc),
+            }
+        result["step_index"] = index
+        results.append(result)
+        if stop_on_error and not result.get("ok", False):
+            return {
+                "ok": False,
+                "stopped_at": index,
+                "completed": index,
+                "total": len(steps),
+                "results": results,
+            }
+
+    return {
+        "ok": all(r.get("ok", False) for r in results),
+        "completed": len(results),
+        "total": len(steps),
+        "results": results,
+    }
+
+
+@mcp.tool(
     name="move_backward",
     description="Drive the EV3 tank motors backward for a timed duration at a given speed percent.",
 )
@@ -89,9 +238,13 @@ def move_backward(
 
 @mcp.tool(
     name="turn_left",
-    description="Differential turn left (left motor reverse, right forward) for a timed duration.",
+    description="Turn left by running a medium motor in reverse for a timed duration.",
 )
 def turn_left(
+    motor_port: str | None = Field(
+        default=None,
+        description="Motor port letter A–D. Defaults to C if omitted.",
+    ),
     duration_s: float | None = Field(
         default=None,
         description="Seconds to turn (clamped to configured max). Uses default if omitted.",
@@ -101,14 +254,20 @@ def turn_left(
         description="Speed percent 1–max (clamped). Uses default if omitted.",
     ),
 ) -> dict[str, Any]:
-    return _run_drive("turn_left", _motion_params(speed_pct, duration_s))
+    return _run_drive(
+        "turn_left", _single_motor_params(motor_port, speed_pct, duration_s)
+    )
 
 
 @mcp.tool(
     name="turn_right",
-    description="Differential turn right (left motor forward, right reverse) for a timed duration.",
+    description="Turn right by running a medium motor forward for a timed duration.",
 )
 def turn_right(
+    motor_port: str | None = Field(
+        default=None,
+        description="Motor port letter A–D. Defaults to C if omitted.",
+    ),
     duration_s: float | None = Field(
         default=None,
         description="Seconds to turn (clamped to configured max). Uses default if omitted.",
@@ -118,7 +277,86 @@ def turn_right(
         description="Speed percent 1–max (clamped). Uses default if omitted.",
     ),
 ) -> dict[str, Any]:
-    return _run_drive("turn_right", _motion_params(speed_pct, duration_s))
+    return _run_drive(
+        "turn_right", _single_motor_params(motor_port, speed_pct, duration_s)
+    )
+
+
+@mcp.tool(
+    name="move_large_motor",
+    description="Run a large motor on a given port for a timed duration at a given speed percent.",
+)
+def move_large_motor(
+    motor_port: str | None = Field(
+        default=None,
+        description="Motor port letter A–D. Defaults to C if omitted.",
+    ),
+    duration_s: float | None = Field(
+        default=None,
+        description="Seconds to run (clamped to configured max). Uses default if omitted.",
+    ),
+    speed_pct: int | None = Field(
+        default=None,
+        description="Speed percent 1–max (clamped). Uses default if omitted.",
+    ),
+) -> dict[str, Any]:
+    return _run_drive(
+        "move_large_motor",
+        _single_motor_params(motor_port, speed_pct, duration_s),
+    )
+
+
+@mcp.tool(
+    name="move_medium_motor",
+    description="Run a medium motor on a given port for a timed duration at a given speed percent.",
+)
+def move_medium_motor(
+    motor_port: str | None = Field(
+        default=None,
+        description="Motor port letter A–D. Defaults to C if omitted.",
+    ),
+    duration_s: float | None = Field(
+        default=None,
+        description="Seconds to run (clamped to configured max). Uses default if omitted.",
+    ),
+    speed_pct: int | None = Field(
+        default=None,
+        description="Speed percent 1–max (clamped). Uses default if omitted.",
+    ),
+) -> dict[str, Any]:
+    return _run_drive(
+        "move_medium_motor",
+        _single_motor_params(motor_port, speed_pct, duration_s),
+    )
+
+
+@mcp.tool(
+    name="calibrate_motor_position",
+    description=(
+        "Reset a motor's tacho encoder so its position reads as 0. "
+        "Works with large or medium motors on the given port."
+    ),
+)
+def calibrate_motor_position(
+    motor_port: str | None = Field(
+        default=None,
+        description="Motor port letter A–D. Defaults to C if omitted.",
+    ),
+) -> dict[str, Any]:
+    port = (motor_port or "C").strip().upper()
+    if port not in {"A", "B", "C", "D"}:
+        raise ValueError(f"Invalid motor port: {motor_port!r}")
+    runner = get_runner()
+    result = runner.run_action("calibrate_motor_position", {"motor_port": port})
+    raw = (result.get("stdout") or "").strip()
+    if result.get("ok") and raw and raw.startswith("{"):
+        try:
+            result["calibration"] = json.loads(raw)
+        except json.JSONDecodeError:
+            result["calibration"] = None
+    else:
+        result["calibration"] = None
+    return result
 
 
 @mcp.tool(

@@ -31,7 +31,8 @@ class CliChat(Chat):
 {query}
 </query>
 
-Use the EV3 MCP tools to carry out their request when motion, stop, beep, connected devices, or status is needed.
+Use the EV3 MCP tools to carry out their request.
+For multi-step plans, prefer run_sequence with all steps in order.
 Answer briefly after tools run. Do not invent tool results.
 """
         self.messages.append({"role": "user", "content": prompt})

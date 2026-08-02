@@ -59,7 +59,15 @@ def _ev3_server_command() -> tuple[str, list[str]]:
 
 async def async_main() -> None:
     model = _resolve_model()
-    openai_service = OpenAIService(model=model, client=openai_client)
+    # Default "none" skips thinking tokens on reasoning models (faster tool calls).
+    # Set OPENAI_REASONING_EFFORT=low|medium|high to enable, or empty to omit.
+    raw_effort = os.getenv("OPENAI_REASONING_EFFORT", "none").strip().lower()
+    reasoning_effort = raw_effort if raw_effort else None
+    openai_service = OpenAIService(
+        model=model,
+        client=openai_client,
+        reasoning_effort=reasoning_effort,
+    )
 
     server_scripts = sys.argv[1:]
     clients: dict[str, MCPClient] = {}

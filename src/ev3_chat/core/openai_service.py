@@ -9,9 +9,13 @@ class OpenAIService:
         client: OpenAI | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
+        reasoning_effort: str | None = "none",
     ):
         self.client = client or OpenAI(base_url=base_url, api_key=api_key)
         self.model = model
+        # "none" disables chain-of-thought on reasoning models (faster).
+        # Set to None to omit the param (servers that reject unknown fields).
+        self.reasoning_effort = reasoning_effort
 
     def add_user_message(self, messages: list, message):
         messages.append({"role": "user", "content": message})
@@ -69,5 +73,9 @@ class OpenAIService:
 
         if tools:
             params["tools"] = tools
+
+        if self.reasoning_effort is not None:
+            # OpenAI / LM Studio: none | minimal | low | medium | high | xhigh
+            params["reasoning_effort"] = self.reasoning_effort
 
         return self.client.chat.completions.create(**params)
