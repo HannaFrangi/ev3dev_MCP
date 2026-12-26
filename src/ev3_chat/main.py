@@ -4,7 +4,7 @@ import sys
 from contextlib import AsyncExitStack
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import AsyncOpenAI
 
 from ev3_chat.core.cli import CliApp
 from ev3_chat.core.cli_chat import CliChat
@@ -33,17 +33,17 @@ if not openai_api_key:
         "Inference Providers permission)."
     )
 
-openai_client = OpenAI(base_url=openai_base_url, api_key=openai_api_key)
+openai_client = AsyncOpenAI(base_url=openai_base_url, api_key=openai_api_key)
 
 
-def _resolve_model() -> str:
+async def _resolve_model() -> str:
     model = openai_model.strip() if openai_model else ""
     if model:
         return model
     # HF router needs an explicit model id; local servers can auto-pick.
     if "huggingface.co" in openai_base_url:
         return DEFAULT_HF_MODEL
-    models = openai_client.models.list()
+    models = await openai_client.models.list()
     assert models.data, (
         "Error: No models available at OPENAI_BASE_URL. "
         "Set OPENAI_MODEL in .env or load a model in LM Studio."
@@ -58,7 +58,7 @@ def _ev3_server_command() -> tuple[str, list[str]]:
 
 
 async def async_main() -> None:
-    model = _resolve_model()
+    model = await _resolve_model()
     # Default "none" skips thinking tokens on reasoning models (faster tool calls).
     # Set OPENAI_REASONING_EFFORT=low|medium|high to enable, or empty to omit.
     raw_effort = os.getenv("OPENAI_REASONING_EFFORT", "none").strip().lower()
@@ -100,7 +100,10 @@ async def async_main() -> None:
 def main() -> None:
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-    asyncio.run(async_main())
+    try:
+        asyncio.run(async_main())
+    except KeyboardInterrupt:
+        pass  # Ctrl+C is how you quit
 
 
 if __name__ == "__main__":

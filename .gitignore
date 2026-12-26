@@ -27,3 +27,6 @@ htmlcov/
 .vscode/
 *.swp
 *~
+
+# Generated knowledge graph
+graphify-out/

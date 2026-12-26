@@ -46,12 +46,16 @@ Never commit a real `.env`.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `EV3_LEFT_MOTOR` / `EV3_RIGHT_MOTOR` | `B` / `C` | Tank drive ports |
+| `EV3_LEFT_MOTOR` / `EV3_RIGHT_MOTOR` | `B` / `C` | Preferred drive ports (see [Motor detection](#motor-detection)) |
 | `EV3_PYTHON_BIN` | `micropython` | Brick interpreter (`micropython` or `python3`) |
 | `EV3_DEFAULT_SPEED` / `EV3_MAX_SPEED` | `40` / `80` | Default and clamp for `speed_pct` |
 | `EV3_DEFAULT_DURATION` / `EV3_MAX_DURATION` | `1.0` / `5.0` | Default and clamp for `duration_s` |
 
-Drive tools use **timed** `on_for_seconds` runs (not infinite spin). Concurrent drive calls are **rejected as busy**; `stop` bypasses the lock and clears it.
+Drive tools use **timed** `on_for_seconds` runs (not infinite spin). Concurrent drive calls are **rejected as busy**, including while a `run_sequence` is in progress.
+
+`stop` interrupts whatever is running: it kills the drive process on the brick, stops every connected motor, and cancels the rest of a sequence. The interrupted call returns `stopped: true`.
+
+If the connection is lost after a move was sent, the move is **not sent again**, because the robot may already have moved. The call returns `outcome_unknown: true`.
 
 ## Run the MCP server
 
@@ -84,6 +88,8 @@ Optional extra MCP server scripts (same pattern as the reference cli_project):
 uv run main.py /path/to/other_mcp_server.py
 ```
 
+**Ctrl+C** while a command is running stops the robot, cancels the rest of the request, and returns to the prompt. If the robot can't be reached, the chat warns that it could not confirm the stop. At the prompt, Ctrl+C quits.
+
 ### Chat client env
 
 | Variable | Default | Purpose |
@@ -95,7 +101,7 @@ uv run main.py /path/to/other_mcp_server.py
 
 **Tool calling:** the EV3 tools only work if the model/provider supports OpenAI-style `tools`. Prefer instruct models known for function calling; you can append `:fastest`, `:cheapest`, or a provider like `:groq` / `:together`.
 
-Smoke-test MCP only (no LLM required) — lists the 7 EV3 tools:
+Smoke-test MCP only (no LLM required) — lists the EV3 tools:
 
 ```bash
 uv run mcp_client.py
@@ -109,11 +115,24 @@ uv run python -c "from ev3_chat.mcp_client import main; import asyncio; asyncio.
 |------|----------|
 | `move_forward` | Both motors forward for `duration_s` / `speed_pct` |
 | `move_backward` | Same, reverse |
-| `turn_left` / `turn_right` | Differential turn |
-| `stop` | Immediate stop — bypasses command lock |
+| `turn_left` / `turn_right` | Turn with the medium motor if there is one, otherwise with both wheels |
+| `move_motor` | Run the motor on one port, whatever type it is |
+| `run_sequence` | Run several actions in order as one plan |
+| `calibrate_motor_position` | Reset the position of the motor on a port to 0 |
+| `stop` | Stops every motor immediately, interrupting any move or sequence |
 | `beep` | Speaker beep |
 | `list_connected_devices` | Live motors/sensors on the brick (address, driver, mode) |
 | `robot_status` | Dry-run flag, SSH state, ports, busy, last error |
+
+### Motor detection
+
+Every motor action checks what is plugged in before it moves anything, and returns `motors_used`.
+
+- **One port** (`move_motor`): runs whatever motor is there.
+- **Driving**: uses `EV3_LEFT_MOTOR` and `EV3_RIGHT_MOTOR` if they hold the same type of motor. Otherwise it uses the only two large motors, with the lower letter on the left.
+- **Turning**: uses the medium motor. With no medium motor, it turns the drive wheels opposite ways.
+
+If a port is empty or the choice is unclear, nothing moves and the error lists the connected motors. Dry-run can't see the brick, so it skips detection.
 
 ## Client wiring
 
@@ -152,6 +171,14 @@ The MCP process must run on a machine that can SSH to the EV3 (typically your Ma
 | `src/ev3_chat/` | CLI chat client (`mcp_client`, `core/*`, `main`) |
 | `main.py` | Thin entry → `ev3_chat.main` (`uv run main.py`) |
 | `mcp_client.py` | Thin smoke-test entry (list tools, no LLM) |
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+No brick needed: the tests run the real SSH code against a pretend EV3 on localhost (`tests/conftest.py`). GitHub also runs them on every pull request.
 
 ## Out of scope (v2)
 

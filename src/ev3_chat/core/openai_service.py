@@ -1,4 +1,4 @@
-from openai import OpenAI
+from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
 
 
@@ -6,12 +6,12 @@ class OpenAIService:
     def __init__(
         self,
         model: str,
-        client: OpenAI | None = None,
+        client: AsyncOpenAI | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         reasoning_effort: str | None = "none",
     ):
-        self.client = client or OpenAI(base_url=base_url, api_key=api_key)
+        self.client = client or AsyncOpenAI(base_url=base_url, api_key=api_key)
         self.model = model
         # "none" disables chain-of-thought on reasoning models (faster).
         # Set to None to omit the param (servers that reject unknown fields).
@@ -54,7 +54,7 @@ class OpenAIService:
     def text_from_message(self, message: ChatCompletionMessage) -> str:
         return message.content or ""
 
-    def chat(
+    async def chat(
         self,
         messages,
         system=None,
@@ -78,4 +78,4 @@ class OpenAIService:
             # OpenAI / LM Studio: none | minimal | low | medium | high | xhigh
             params["reasoning_effort"] = self.reasoning_effort
 
-        return self.client.chat.completions.create(**params)
+        return await self.client.chat.completions.create(**params)

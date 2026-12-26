@@ -19,3 +19,12 @@ ev3-chat = "ev3_chat.main:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:anyio"  # its pytest plugin is unused and warns on pytest 9
