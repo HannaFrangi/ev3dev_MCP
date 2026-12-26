@@ -45,4 +45,4 @@ def test_tool_calls_run_even_if_the_provider_reports_a_normal_finish(
     chat.type("go\r")
     chat.wait_for("Moved.")
 
-    assert brick.events() == ["run outB", "run outC"]
+    assert sorted(brick.events()) == ["run outB", "run outC"]

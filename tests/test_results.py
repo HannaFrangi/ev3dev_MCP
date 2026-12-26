@@ -9,7 +9,7 @@ from conftest import run_with_client
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
-def test_results_do_not_include_the_brick_script(runner, dry_run):
+def test_results_do_not_include_the_shell_commands(runner, dry_run):
     runner.settings = dataclasses.replace(runner.settings, dry_run=dry_run)
     results = {}
 
@@ -23,5 +23,5 @@ def test_results_do_not_include_the_brick_script(runner, dry_run):
     run_with_client(scenario)
 
     assert results["move"]["ok"] and results["sequence"]["ok"]
-    assert "import" not in json.dumps(results)
+    assert "tacho-motor" not in json.dumps(results)
     assert len(json.dumps(results["move"])) < 500

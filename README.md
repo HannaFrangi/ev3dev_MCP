@@ -1,6 +1,6 @@
 # EV3 MCP Server
 
-Host-side [FastMCP](https://github.com/modelcontextprotocol/python-sdk) **stdio** server that any MCP client can use to drive a LEGO Mindstorms EV3 over Wi-Fi SSH. MCP stays on your Mac; only thin `ev3dev2` code runs on the brick (MicroPython by default).
+Host-side [FastMCP](https://github.com/modelcontextprotocol/python-sdk) **stdio** server that any MCP client can use to drive a LEGO Mindstorms EV3 over Wi-Fi SSH. Everything runs on your Mac; the brick only gets plain shell commands, so no Python has to start there.
 
 This repo also includes a **CLI chat client** that uses [Hugging Face Inference Providers](https://huggingface.co/docs/inference-providers) (OpenAI-compatible) by default, spawns the local EV3 MCP server, and lets you type natural language like `move forward`.
 
@@ -10,14 +10,14 @@ This repo also includes a **CLI chat client** that uses [Hugging Face Inference 
 CLI chat (ev3-chat / main.py)  or  Cursor / Claude Desktop
         │ stdio MCP tools
         ▼
-ev3_mcp on Mac  ──persistent SSH──►  EV3 brick (ev3dev2 motors)
+ev3_mcp on Mac  ──persistent SSH──►  EV3 brick (shell + ev3dev motor files)
 ```
 
 ## Requirements
 
 - Python 3.10+
 - [uv](https://docs.astral.sh/uv/) (recommended)
-- EV3 running [ev3dev](https://www.ev3dev.org/) with `ev3dev2` (MicroPython preferred; `python3-ev3dev2` also works)
+- EV3 running [ev3dev](https://www.ev3dev.org/) (nothing to install on it)
 - SSH reachability from the host (password auth by default)
 - For the chat CLI: a [Hugging Face](https://huggingface.co/settings/tokens) token with **Inference Providers** permission (or any OpenAI-compatible endpoint)
 
@@ -29,7 +29,7 @@ uv sync
 cp .env.example .env   # edit only when leaving dry-run / set LLM vars for chat
 ```
 
-**Dry-run is on by default** (`EV3_DRY_RUN=1`): no SSH is opened at startup or on tool calls; tools log the would-be remote Python and return fake success shaped like real results. Flip to `EV3_DRY_RUN=0` only after `EV3_HOST` is reachable and `EV3_PASSWORD` works.
+**Dry-run is on by default** (`EV3_DRY_RUN=1`): no SSH is opened at startup or on tool calls; tools log the shell command they would start and return fake success shaped like real results. Flip to `EV3_DRY_RUN=0` only after `EV3_HOST` is reachable and `EV3_PASSWORD` works.
 
 When dry-run is off, the MCP server **connects over SSH immediately on startup** (eager connect) and logs success or failure. Tool calls still reconnect if the session drops.
 
@@ -47,13 +47,12 @@ Never commit a real `.env`.
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `EV3_LEFT_MOTOR` / `EV3_RIGHT_MOTOR` | `B` / `C` | Preferred drive ports (see [Motor detection](#motor-detection)) |
-| `EV3_PYTHON_BIN` | `micropython` | Brick interpreter (`micropython` or `python3`) |
 | `EV3_DEFAULT_SPEED` / `EV3_MAX_SPEED` | `40` / `80` | Default and clamp for `speed_pct` |
 | `EV3_DEFAULT_DURATION` / `EV3_MAX_DURATION` | `1.0` / `5.0` | Default and clamp for `duration_s` |
 
-Drive tools use **timed** `on_for_seconds` runs (not infinite spin). Concurrent drive calls are **rejected as busy**, including while a `run_sequence` is in progress.
+Drive tools use ev3dev's `run-timed` command, so the motors stop by themselves even if the connection drops. Concurrent drive calls are **rejected as busy**, including while a `run_sequence` is in progress.
 
-`stop` interrupts whatever is running: it kills the drive process on the brick, stops every connected motor, and cancels the rest of a sequence. The interrupted call returns `stopped: true`.
+`stop` interrupts whatever is running: it stops every connected motor, kills the waiting shell on the brick, and cancels the rest of a sequence. The interrupted call returns `stopped: true`.
 
 If the connection is lost after a move was sent, the move is **not sent again**, because the robot may already have moved. The call returns `outcome_unknown: true`.
 

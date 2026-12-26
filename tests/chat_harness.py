@@ -100,7 +100,7 @@ class Chat:
         self.keyboard, terminal = pty.openpty()
         script = Path(__file__).with_name("chat_in_terminal.py")
         self.process = subprocess.Popen(
-            [sys.executable, str(script), str(brick.port)],
+            [sys.executable, str(script), str(brick.port), str(brick.sysfs)],
             stdin=terminal,
             stdout=terminal,
             stderr=terminal,

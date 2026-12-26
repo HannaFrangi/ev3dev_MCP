@@ -44,7 +44,6 @@ class Settings:
     password: str | None  # primary auth; prefer over ssh_key_path
     ssh_key_path: Path  # optional fallback when password is unset
     dry_run: bool
-    python_bin: str  # brick interpreter: micropython (faster) or python3
     left_motor: str
     right_motor: str
     default_speed: int
@@ -72,15 +71,12 @@ def load_settings() -> Settings:
     if password is not None and password.strip() == "":
         password = None
 
-    python_bin = os.getenv("EV3_PYTHON_BIN", "micropython").strip() or "micropython"
-
     return Settings(
         host=os.getenv("EV3_HOST", "192.168.1.100").strip(),
         user=os.getenv("EV3_USER", "robot").strip(),
         password=password,
         ssh_key_path=_expand_path(os.getenv("EV3_SSH_KEY_PATH"), "~/.ssh/id_ev3"),
         dry_run=_env_bool("EV3_DRY_RUN", True),
-        python_bin=python_bin,
         left_motor=os.getenv("EV3_LEFT_MOTOR", "B").strip().upper(),
         right_motor=os.getenv("EV3_RIGHT_MOTOR", "C").strip().upper(),
         default_speed=_env_int("EV3_DEFAULT_SPEED", 40),

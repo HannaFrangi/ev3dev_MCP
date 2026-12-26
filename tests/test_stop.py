@@ -88,22 +88,18 @@ def test_stop_cancels_the_rest_of_a_sequence(brick):
     assert brick.events().count("run outB") == 1
 
 
-def test_stop_cancels_a_move_the_brick_is_still_loading(brick, runner):
-    brick.slow_next_import(1.0)
+def test_stop_cancels_a_move_that_reaches_the_brick_late(brick, runner):
+    """The move was sent before the stop, but the brick has not acted on it yet."""
+    brick.delay_next_input = 1.0
     move = threading.Thread(
-        target=runner.run_action,
-        args=(
-            "move_forward",
-            {"left_port": "B", "right_port": "C", "speed_pct": 40, "duration_s": 2},
-        ),
+        target=server.move_forward, kwargs={"duration_s": 2, "speed_pct": 40}
     )
     move.start()
-    while (brick.root / "slow_next_import").exists():
-        time.sleep(0.01)
+    assert brick.input_is_delayed.wait(timeout=5)
 
     run_with_client(lambda call: call("stop"))
     move.join()
-    time.sleep(1.2)  # long enough for the move to have finished loading
+    time.sleep(1.2)  # long enough for the late input to have arrived
 
     assert "run outB" not in brick.events()
 

@@ -2,53 +2,17 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import logging
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 import paramiko
 
+from ev3_mcp import brick_shell
 from ev3_mcp.config import Settings, load_settings
 
 logger = logging.getLogger("ev3_mcp.ssh")
-
-DRIVE_SCRIPT_PATH = Path(__file__).resolve().parent / "robot_scripts" / "drive.py"
-
-
-def _remote_python_bootstrap(python_bin: str, tag: str | None = None) -> str:
-    """Decode base64 on the brick, then exec.
-
-    Avoids shell quoting/locale issues when shipping multi-line source over SSH.
-    Defaults to micropython (faster load than CPython on EV3; same ev3dev2 API).
-    A tag is added as a comment, which makes the process findable by command line.
-    """
-    comment = f"  # {tag}" if tag else ""
-    return (
-        f"{python_bin} -c "
-        "'import base64,sys; exec(base64.b64decode(sys.stdin.read()).decode(\"utf-8\"))"
-        f"{comment}'"
-    )
-
-
-# Drive tools that must serialize on the brick
-DRIVE_ACTIONS = frozenset(
-    {
-        "move_forward",
-        "move_backward",
-        "turn_left",
-        "turn_right",
-        "move_motor",
-    }
-)
-
-
-# Tags drive processes on the brick so `stop` can find and kill them. Killing them
-# matters because a move that is still loading would otherwise start after the stop.
-DRIVE_PROCESS_TAG = "ev3_mcp_drive"
 
 BUSY_MESSAGE = (
     "Robot is busy with another drive command; retry after it finishes or call stop"
@@ -216,55 +180,28 @@ class SSHRunner:
 
     # --- remote execution -------------------------------------------------
 
-    def _bootstrap(self, action: str) -> str:
-        if action in DRIVE_ACTIONS:
-            return _remote_python_bootstrap(self.settings.python_bin, DRIVE_PROCESS_TAG)
-        bootstrap = _remote_python_bootstrap(self.settings.python_bin)
-        if action == "stop":
-            # The brackets keep the pattern from matching the shell that runs pkill.
-            pattern = f"[{DRIVE_PROCESS_TAG[0]}]{DRIVE_PROCESS_TAG[1:]}"
-            return f"pkill -f '{pattern}'; {bootstrap}"
-        return bootstrap
-
-    def _load_drive_source(self) -> str:
-        return DRIVE_SCRIPT_PATH.read_text(encoding="utf-8")
-
-    def build_remote_python(self, action: str, params: dict[str, Any]) -> str:
-        """Build the full Python/MicroPython source that would run on the brick."""
-        source = self._load_drive_source()
-        # Append dispatch; params must be a literal-safe dict
-        invoke = (
-            "\n\n# --- MCP host invocation ---\n"
-            f"run_action({action!r}, {params!r})\n"
-        )
-        return source + invoke
-
-    def _encode_remote_payload(self, code: str) -> str:
-        """ASCII base64 of UTF-8 source for the remote bootstrap."""
-        return base64.b64encode(code.encode("utf-8")).decode("ascii")
-
     def _send(
-        self, stdin: paramiko.ChannelStdinFile, code: str, lock_token: int | None
+        self, stdin: paramiko.ChannelStdinFile, commands: str, lock_token: int | None
     ) -> bool:
-        """Hand the script to the waiting process, unless stop came first.
+        """Hand the commands to the waiting shell, unless stop came first.
 
-        The process does nothing until it has the whole script. Checking and sending
-        under the lock means stop either prevents the send or finds a process to kill.
+        Checking and sending under the lock means stop either prevents the send or finds
+        a process to kill.
         """
         with self._busy_lock:
             if lock_token is not None and self._lock_generation != lock_token:
                 return False
-            stdin.write(self._encode_remote_payload(code))
+            stdin.write(commands + "\n")
             stdin.channel.shutdown_write()
             return True
 
     def _run_remote(
-        self, action: str, code: str, lock_token: int | None
+        self, action: str, params: dict[str, Any], lock_token: int | None
     ) -> dict[str, Any]:
-        """Run the script on the brick, reconnecting and retrying once if the link fails.
+        """Run an action on the brick, reconnecting and retrying once if the link fails.
 
-        A move is only retried if the script was never sent. After that the robot may
-        already have moved, and sending it again could move it twice.
+        A move is only retried if its commands were never sent. After that the robot may
+        already have moved, and sending them again could move it twice.
         """
         for retry_allowed in (True, False):
             self.ensure_connected()
@@ -274,10 +211,14 @@ class SSHRunner:
                 if client is None:
                     raise ConnectionError("SSH connection lost")
                 stdin, stdout, stderr = client.exec_command(
-                    self._bootstrap(action), timeout=60
+                    brick_shell.shell_command(action), timeout=60
                 )
+                commands, motors = "", []
+                if action in brick_shell.MOTOR_ACTIONS:
+                    connected = brick_shell.read_motors(stdout)
+                    commands, motors = brick_shell.plan(action, params, connected)
                 may_have_run = True
-                if not self._send(stdin, code, lock_token):
+                if not self._send(stdin, commands, lock_token):
                     stdin.channel.close()
                     return self._stopped_result(action)
                 out = stdout.read().decode("utf-8", errors="replace")
@@ -286,12 +227,15 @@ class SSHRunner:
                 if exit_status == NO_EXIT_STATUS:
                     raise ConnectionError(f"{action} ended without reporting a result")
                 break
+            except brick_shell.WiringError as exc:
+                stdin.channel.close()
+                return {"ok": False, "dry_run": False, "error": str(exc)}
             except Exception as exc:
                 if lock_token is not None and not self._owns_drive_lock(lock_token):
                     return self._stopped_result(action)
                 self._discard_connection(client)
                 self._last_error = str(exc) or type(exc).__name__
-                if may_have_run and action in DRIVE_ACTIONS:
+                if may_have_run and action in brick_shell.DRIVE_ACTIONS:
                     return self._outcome_unknown_result(action)
                 if not retry_allowed:
                     raise
@@ -300,24 +244,24 @@ class SSHRunner:
             return self._stopped_result(action)
 
         if exit_status != 0:
-            self._last_error = err.strip() or f"remote {self.settings.python_bin} exited {exit_status}"
-            return {
-                "ok": False,
-                "dry_run": False,
-                "stdout": out,
-                "stderr": err,
-                "exit_status": exit_status,
-                "error": self._last_error,
-            }
+            self._last_error = err.strip() or f"{action} exited with {exit_status}"
+            return {"ok": False, "dry_run": False, "error": self._last_error}
 
         self._last_error = None
-        return {
-            "ok": True,
-            "dry_run": False,
-            "stdout": out,
-            "stderr": err,
-            "exit_status": exit_status,
-        }
+        result: dict[str, Any] = {"ok": True, "dry_run": False}
+        if action in brick_shell.DRIVE_ACTIONS:
+            result["motors_used"] = {motor.port: motor.kind for motor in motors}
+        elif action == "calibrate_motor_position":
+            before, after = out.split()
+            result["calibration"] = {
+                "motor_port": motors[0].port,
+                "address": motors[0].address,
+                "position_before": int(before),
+                "position_after": int(after),
+            }
+        elif action == "list_connected_devices":
+            result["devices"] = brick_shell.read_devices(out)
+        return result
 
     @staticmethod
     def _stopped_result(action: str) -> dict[str, Any]:
@@ -348,17 +292,16 @@ class SSHRunner:
         bypass_lock: bool = False,
         lock_token: int | None = None,
     ) -> dict[str, Any]:
-        """Run a named drive.py action on the brick (or dry-run).
+        """Run a named action on the brick (or dry-run).
 
         bypass_lock takes the drive lock from whoever holds it (used by stop).
         lock_token runs the action under a lock the caller already holds.
         """
         params = dict(params or {})
-        code = self.build_remote_python(action, params)
         acquired: int | None = None
         if bypass_lock:
             acquired = self.preempt_drive_lock()
-        elif lock_token is None and action in DRIVE_ACTIONS:
+        elif lock_token is None and action in brick_shell.DRIVE_ACTIONS:
             acquired = lock_token = self.try_acquire_drive_lock()
             if acquired is None:
                 raise RobotBusyError(BUSY_MESSAGE)
@@ -367,23 +310,16 @@ class SSHRunner:
             if self.settings.dry_run:
                 logger.info("[dry-run] would run action=%s params=%s", action, params)
                 logger.info(
-                    "[dry-run] remote command:\n%s  # stdin: base64 of the source below\n%s",
-                    self._bootstrap(action),
-                    code,
+                    "[dry-run] shell command:\n%s", brick_shell.shell_command(action)
                 )
                 result: dict[str, Any] = {
                     "ok": True,
                     "dry_run": True,
                     "action": action,
                     "params": params,
-                    "stdout": "",
-                    "stderr": "",
-                    "exit_status": 0,
                 }
             else:
-                result = self._run_remote(action, code, lock_token)
-                if result["ok"] and action in DRIVE_ACTIONS:
-                    result.update(json.loads(result["stdout"]))
+                result = self._run_remote(action, params, lock_token)
                 result["action"] = action
                 result["params"] = params
 
@@ -416,7 +352,6 @@ class SSHRunner:
             "auth_mode": auth_mode,
             "password_configured": bool(self.settings.password),
             "ssh_key_path": str(self.settings.ssh_key_path),
-            "python_bin": self.settings.python_bin,
             "left_motor": self.settings.left_motor,
             "right_motor": self.settings.right_motor,
             "default_speed": self.settings.default_speed,

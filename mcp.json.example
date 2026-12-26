@@ -15,7 +15,6 @@
         "EV3_HOST": "192.168.1.100",
         "EV3_USER": "robot",
         "EV3_PASSWORD": "maker",
-        "EV3_PYTHON_BIN": "micropython",
         "EV3_LEFT_MOTOR": "B",
         "EV3_RIGHT_MOTOR": "C",
         "EV3_MAX_SPEED": "80",
