@@ -137,6 +137,24 @@ def test_result_names_the_motors_that_were_used(brick):
     assert result["motors_used"] == {"A": "large", "D": "large"}
 
 
+def test_connected_devices_are_listed(brick):
+    brick.wire(A=MEDIUM)
+    brick.plug_in_sensor(2, "lego-ev3-touch", "TOUCH")
+
+    result = call("list_connected_devices")
+
+    assert result["devices"] == {
+        "motors": [{"address": "ev3-ports:outA", "driver_name": "lego-ev3-m-motor"}],
+        "sensors": [
+            {
+                "address": "ev3-ports:in2",
+                "driver_name": "lego-ev3-touch",
+                "mode": "TOUCH",
+            }
+        ],
+    }
+
+
 def test_calibrating_an_empty_port_fails(brick):
     brick.wire(B=LARGE)
 

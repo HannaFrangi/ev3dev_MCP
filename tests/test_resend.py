@@ -67,6 +67,15 @@ def test_move_is_retried_when_it_never_reached_the_brick(brick, runner, monkeypa
     assert brick.events().count("run outB") == 1
 
 
+def test_move_is_retried_when_the_link_drops_before_it_was_sent(brick, runner):
+    brick.drop_link_on_next_command = True
+
+    result = runner.run_action("move_forward", MOVE)
+
+    assert result["ok"] is True
+    assert brick.events().count("run outB") == 1
+
+
 def test_stop_is_resent_when_the_link_drops(brick, runner):
     brick.drop_link_after_next_command = True
 

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import socket
 import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -18,10 +18,10 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from chat_harness import Chat, Model
-from ev3_mcp import server, ssh_runner
+from fake_motor import FakeMotor
+from ev3_mcp import brick_shell, server, ssh_runner
 from ev3_mcp.config import Settings
 
-FAKE_LIBRARY = Path(__file__).parent / "fake_brick"
 LARGE, MEDIUM, NXT = "lego-ev3-l-motor", "lego-ev3-m-motor", "lego-nxt-motor"
 
 
@@ -65,52 +65,77 @@ class _Session(paramiko.ServerInterface):
 
 class Brick:
     def __init__(self, root: Path) -> None:
-        self.root = root
+        self.shell = "/bin/sh"
+        self.sysfs = root / "sys"
+        self._events = root / "events"
+        self._programs = root / "bin"
+        self._programs.mkdir()
+        beep = self._programs / "beep"
+        beep.write_text(f"#!/bin/sh\necho beep >>{self._events}\nsleep 0.5\n")
+        beep.chmod(0o755)
+
         self.go_silent_on_next_command = False
+        self.drop_link_on_next_command = False
         self.drop_link_after_next_command = False
+        self.delay_next_input = 0.0
+        self.input_is_delayed = threading.Event()
+
+        self._motors: dict[str, FakeMotor] = {}
+        self._plugged_in = 0
         self._transports: list[paramiko.Transport] = []
         self._silent_channels: list[paramiko.Channel] = []
         self._host_key = paramiko.RSAKey.generate(2048)
         self._socket = socket.create_server(("127.0.0.1", 0))
         self.port = self._socket.getsockname()[1]
-        self.plug_in("B", LARGE)
-        self.plug_in("C", LARGE)
+        self.wire(B=LARGE, C=LARGE)
         threading.Thread(target=self._accept, daemon=True).start()
 
     # --- what a person at the robot can do or see ---
 
     def plug_in(self, port: str, driver: str) -> None:
-        (self.root / f"out{port}.until").write_text("0")
-        (self.root / f"out{port}.position").write_text("250")
-        (self.root / f"out{port}.driver").write_text(driver)
+        if port in self._motors:
+            self._unplug(port)
+        # ev3dev numbers motors in the order they are plugged in, not by port
+        directory = self.sysfs / "tacho-motor" / f"motor{self._plugged_in}"
+        self._plugged_in += 1
+        self._motors[port] = FakeMotor(directory, port, driver, self._log)
+
+    def _unplug(self, port: str) -> None:
+        motor = self._motors.pop(port)
+        motor.unplug()
+        shutil.rmtree(motor._directory)
 
     def wire(self, **drivers: str) -> None:
-        """Unplug everything, then plug in e.g. A=LARGE, D=MEDIUM."""
-        for path in self.root.glob("out*"):
-            path.unlink()
-        for port, driver in drivers.items():
-            self.plug_in(port, driver)
+        """Unplug every motor, then plug in e.g. D=MEDIUM, A=LARGE."""
+        for port in list(self._motors):
+            self._unplug(port)
+        for port in sorted(drivers, reverse=True):
+            self.plug_in(port, drivers[port])
 
-    def speeds(self) -> dict[str, int]:
-        """Signed speed of every motor that has run, by port letter."""
-        return {
-            path.stem[-1]: int(path.read_text()) for path in self.root.glob("out*.speed")
-        }
+    def plug_in_sensor(self, number: int, driver: str, mode: str) -> None:
+        directory = self.sysfs / "lego-sensor" / f"sensor{number}"
+        directory.mkdir(parents=True)
+        (directory / "address").write_text(f"ev3-ports:in{number}\n")
+        (directory / "driver_name").write_text(driver + "\n")
+        (directory / "mode").write_text(mode + "\n")
+
+    def _log(self, event: str) -> None:
+        with self._events.open("a") as f:
+            f.write(event + "\n")
 
     def events(self) -> list[str]:
-        path = self.root / "events"
-        lines = path.read_text().splitlines() if path.exists() else []
-        return [line.split(" ", 1)[1] for line in lines]
+        return self._events.read_text().splitlines() if self._events.exists() else []
 
     def moving(self) -> set[str]:
-        return {
-            path.stem
-            for path in self.root.glob("out*.until")
-            if time.time() < float(path.read_text())
-        }
+        return {f"out{port}" for port, motor in self._motors.items() if motor.moving()}
 
-    def slow_next_import(self, seconds: float) -> None:
-        (self.root / "slow_next_import").write_text(str(seconds))
+    def speeds(self) -> dict[str, int]:
+        """Signed speed, in percent, of every motor that has run, by port letter."""
+        return {
+            port: motor.last_speed
+            for port, motor in self._motors.items()
+            if motor.last_speed is not None
+        }
 
     def drop_connections(self) -> None:
         for transport in self._transports:
@@ -134,6 +159,10 @@ class Brick:
             transport.start_server(server=_Session(self))
 
     def execute(self, channel: paramiko.Channel, command: str) -> None:
+        if self.drop_link_on_next_command:
+            self.drop_link_on_next_command = False
+            self.drop_connections()
+            return
         if self.drop_link_after_next_command:
             self.drop_link_after_next_command = False
             while channel.recv(65536):
@@ -141,29 +170,28 @@ class Brick:
             self.drop_connections()
             return
         silent, self.go_silent_on_next_command = self.go_silent_on_next_command, False
+        delay, self.delay_next_input = self.delay_next_input, 0.0
 
         process = subprocess.Popen(
-            ["/bin/sh", "-c", command],
+            [self.shell, "-c", command],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env={
-                "PATH": os.environ["PATH"],
-                "PYTHONPATH": str(FAKE_LIBRARY),
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "FAKE_BRICK_DIR": str(self.root),
-            },
+            env={"PATH": f"{self._programs}:/usr/bin:/bin"},
         )
+        got_input = threading.Event()
         threading.Thread(
-            target=self._feed, args=(channel, process), daemon=True
+            target=self._feed, args=(channel, process, delay, got_input), daemon=True
         ).start()
-        out, err = process.stdout.read(), process.stderr.read()
-        status = process.wait()
-        if silent:
-            self._silent_channels.append(channel)  # link looks open, nothing arrives
-            return
         try:
-            channel.sendall(out)
+            while data := os.read(process.stdout.fileno(), 65536):
+                if not (silent and got_input.is_set()):
+                    channel.sendall(data)
+            err = process.stderr.read()
+            status = process.wait()
+            if silent:
+                self._silent_channels.append(channel)  # link looks open, nothing comes
+                return
             channel.sendall_stderr(err)
             if status >= 0:  # sshd reports no exit status for a killed process
                 channel.send_exit_status(status)
@@ -171,11 +199,16 @@ class Brick:
         except (OSError, EOFError, paramiko.SSHException):
             pass  # the client has gone
 
-    @staticmethod
-    def _feed(channel: paramiko.Channel, process: subprocess.Popen) -> None:
+    def _feed(self, channel, process, delay: float, got_input: threading.Event) -> None:
         try:
             while data := channel.recv(65536):
+                got_input.set()
+                if delay:
+                    self.input_is_delayed.set()
+                    time.sleep(delay)
                 process.stdin.write(data)
+                process.stdin.flush()
+            got_input.set()
             process.stdin.close()
         except OSError:
             pass  # the process was killed
@@ -186,13 +219,16 @@ def brick(tmp_path):
     brick = Brick(tmp_path)
     yield brick
     brick.shut_down()
+    brick.wire()
 
 
 @pytest.fixture
 def runner(brick, monkeypatch):
     """The real SSHRunner, connected to the pretend brick and used by the MCP tools."""
     # stop kills processes by tag, so test runs must not share one
-    monkeypatch.setattr(ssh_runner, "DRIVE_PROCESS_TAG", f"ev3_test_{uuid.uuid4().hex}")
+    tag = f"ev3_test_{uuid.uuid4().hex}"
+    monkeypatch.setattr(brick_shell, "DRIVE_PROCESS_TAG", tag)
+    monkeypatch.setattr(brick_shell, "SYSFS", str(brick.sysfs))
     connect = paramiko.SSHClient.connect
     monkeypatch.setattr(
         paramiko.SSHClient,
@@ -206,7 +242,6 @@ def runner(brick, monkeypatch):
             password="maker",
             ssh_key_path=Path("unused"),
             dry_run=False,
-            python_bin=sys.executable,
             left_motor="B",
             right_motor="C",
             default_speed=40,

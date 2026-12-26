@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import json
 import logging
 from collections.abc import Callable
 from typing import Any, Literal
@@ -354,17 +353,7 @@ def calibrate_motor_position(
     ),
 ) -> dict[str, Any]:
     port = _valid_port(motor_port or "C")
-    runner = get_runner()
-    result = runner.run_action("calibrate_motor_position", {"motor_port": port})
-    raw = (result.get("stdout") or "").strip()
-    if result.get("ok") and raw and raw.startswith("{"):
-        try:
-            result["calibration"] = json.loads(raw)
-        except json.JSONDecodeError:
-            result["calibration"] = None
-    else:
-        result["calibration"] = None
-    return result
+    return get_runner().run_action("calibrate_motor_position", {"motor_port": port})
 
 
 @_robot_tool(
@@ -395,17 +384,7 @@ def beep() -> dict[str, Any]:
     ),
 )
 def list_connected_devices() -> dict[str, Any]:
-    runner = get_runner()
-    result = runner.run_action("list_connected_devices", {})
-    raw = (result.get("stdout") or "").strip()
-    if result.get("ok") and raw:
-        try:
-            result["devices"] = json.loads(raw)
-        except json.JSONDecodeError:
-            result["devices"] = None
-    else:
-        result["devices"] = None
-    return result
+    return get_runner().run_action("list_connected_devices")
 
 
 @_robot_tool(
