@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
@@ -117,6 +118,9 @@ class Brick:
             transport.close()
 
     def shut_down(self) -> None:
+        # On Linux, close alone leaves a waiting accept() to take one more connection.
+        with contextlib.suppress(OSError):
+            self._socket.shutdown(socket.SHUT_RDWR)
         self._socket.close()
         self.drop_connections()
 
