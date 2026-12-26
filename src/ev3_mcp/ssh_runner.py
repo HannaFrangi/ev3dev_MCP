@@ -355,12 +355,6 @@ class SSHRunner:
         """
         params = dict(params or {})
         code = self.build_remote_python(action, params)
-        bootstrap = self._bootstrap(action)
-        would_send = (
-            f"{bootstrap}  # stdin: base64({len(code)} bytes source)\n"
-            f"# decoded source begins\n{code}"
-        )
-
         acquired: int | None = None
         if bypass_lock:
             acquired = self.preempt_drive_lock()
@@ -372,13 +366,16 @@ class SSHRunner:
         try:
             if self.settings.dry_run:
                 logger.info("[dry-run] would run action=%s params=%s", action, params)
-                logger.info("[dry-run] remote command:\n%s", would_send)
+                logger.info(
+                    "[dry-run] remote command:\n%s  # stdin: base64 of the source below\n%s",
+                    self._bootstrap(action),
+                    code,
+                )
                 result: dict[str, Any] = {
                     "ok": True,
                     "dry_run": True,
                     "action": action,
                     "params": params,
-                    "command": would_send,
                     "stdout": "",
                     "stderr": "",
                     "exit_status": 0,
@@ -389,7 +386,6 @@ class SSHRunner:
                     result.update(json.loads(result["stdout"]))
                 result["action"] = action
                 result["params"] = params
-                result["command"] = would_send
 
             return result
         finally:
