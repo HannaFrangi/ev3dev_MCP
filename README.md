@@ -178,7 +178,7 @@ The MCP process must run on a machine that can SSH to the EV3 (typically your Ma
 uv run pytest
 ```
 
-No brick needed: the tests run the real SSH code against a pretend EV3 on localhost (`tests/conftest.py`).
+No brick needed: the tests run the real SSH code against a pretend EV3 on localhost (`tests/conftest.py`). GitHub also runs them on every pull request.
 
 ## Out of scope (v2)
 
