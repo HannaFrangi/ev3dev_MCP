@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 from contextlib import AsyncExitStack
@@ -19,6 +20,7 @@ class MCPClient:
         self._args = args
         self._env = env
         self._session: Optional[ClientSession] = None
+        self._late_messages = None
         self._exit_stack: AsyncExitStack = AsyncExitStack()
 
     async def connect(self):
@@ -31,6 +33,7 @@ class MCPClient:
             stdio_client(server_params)
         )
         _stdio, _write = stdio_transport
+        self._late_messages = _stdio.clone()
         self._session = await self._exit_stack.enter_async_context(
             ClientSession(_stdio, _write)
         )
@@ -72,8 +75,20 @@ class MCPClient:
         return resource
 
     async def cleanup(self):
-        await self._exit_stack.aclose()
+        # The MCP library crashes, and kills the server, if a message arrives during
+        # shutdown and nobody is listening. So listen until the server has exited.
+        listener = asyncio.create_task(self._discard_late_messages())
+        try:
+            await self._exit_stack.aclose()
+        finally:
+            listener.cancel()
         self._session = None
+
+    async def _discard_late_messages(self):
+        if self._late_messages is not None:
+            async with self._late_messages:
+                async for _ in self._late_messages:
+                    pass
 
     async def __aenter__(self):
         await self.connect()
@@ -94,8 +109,6 @@ async def main():
 
 
 if __name__ == "__main__":
-    import asyncio
-
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
     asyncio.run(main())
