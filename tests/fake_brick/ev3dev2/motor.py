@@ -6,7 +6,7 @@ import time
 
 from ev3dev2 import DeviceNotFound
 
-OUTPUT_A, OUTPUT_B, OUTPUT_C, OUTPUT_D = "outA", "outB", "outC", "outD"
+OUTPUT_A, OUTPUT_B, OUTPUT_C, OUTPUT_D = ["ev3-ports:out" + port for port in "ABCD"]
 
 _ROOT = os.environ["FAKE_BRICK_DIR"]
 
@@ -26,40 +26,52 @@ class Motor:
 
     def __init__(self, address):
         self.address = address
+        self._name = address.split(":")[-1]
         try:
-            with open(os.path.join(_ROOT, address + ".driver")) as f:
-                self.driver_name = f.read()
+            self.driver_name = self._read("driver")
         except FileNotFoundError:
             raise DeviceNotFound(address)
         if self._drivers and self.driver_name not in self._drivers:
             raise DeviceNotFound(address)
 
-    def _set_running_until(self, when):
-        path = os.path.join(_ROOT, self.address + ".until")
+    def _read(self, attribute):
+        with open(os.path.join(_ROOT, self._name + "." + attribute)) as f:
+            return f.read()
+
+    def _write(self, attribute, value):
+        path = os.path.join(_ROOT, self._name + "." + attribute)
         scratch = "{}.{}".format(path, os.getpid())
         with open(scratch, "w") as f:
-            f.write(str(when))
+            f.write(str(value))
         os.replace(scratch, path)
 
     def _running(self):
-        with open(os.path.join(_ROOT, self.address + ".until")) as f:
-            return time.time() < float(f.read())
+        return time.time() < float(self._read("until"))
 
-    def run_timed(self, seconds):
-        log("run " + self.address)
-        self._set_running_until(time.time() + seconds)
+    @property
+    def position(self):
+        return int(self._read("position"))
+
+    @position.setter
+    def position(self, value):
+        self._write("position", value)
+
+    def run_timed(self, speed, seconds):
+        self._write("speed", speed.percent)
+        log("run " + self._name)
+        self._write("until", time.time() + seconds)
 
     def wait_until_not_moving(self):
         while self._running():
             time.sleep(0.01)
 
     def on_for_seconds(self, speed, seconds):
-        self.run_timed(seconds)
+        self.run_timed(speed, seconds)
         self.wait_until_not_moving()
 
     def off(self, brake=True):
-        self._set_running_until(0)
-        log("off " + self.address)
+        self._write("until", 0)
+        log("off " + self._name)
 
 
 class LargeMotor(Motor):
@@ -75,8 +87,8 @@ class MoveTank:
         self.motors = [motor_class(left_motor_port), motor_class(right_motor_port)]
 
     def on_for_seconds(self, left_speed, right_speed, seconds):
-        for motor in self.motors:
-            motor.run_timed(seconds)
+        for motor, speed in zip(self.motors, (left_speed, right_speed)):
+            motor.run_timed(speed, seconds)
         for motor in self.motors:
             motor.wait_until_not_moving()
 
@@ -88,4 +100,4 @@ class MoveTank:
 def list_motors():
     for name in sorted(os.listdir(_ROOT)):
         if name.endswith(".driver"):
-            yield Motor(name[: -len(".driver")])
+            yield Motor("ev3-ports:" + name[: -len(".driver")])

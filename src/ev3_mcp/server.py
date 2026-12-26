@@ -45,24 +45,17 @@ SequenceAction = Literal[
     "move_backward",
     "turn_left",
     "turn_right",
-    "move_large_motor",
-    "move_medium_motor",
+    "move_motor",
     "calibrate_motor_position",
     "stop",
     "beep",
 ]
 
-_TANK_ACTIONS = frozenset({"move_forward", "move_backward"})
-_SINGLE_MOTOR_ACTIONS = frozenset(
-    {"turn_left", "turn_right", "move_large_motor", "move_medium_motor"}
-)
-
-
 class SequenceStep(BaseModel):
     action: SequenceAction = Field(
         description=(
             "Action to run: move_forward, move_backward, turn_left, turn_right, "
-            "move_large_motor, move_medium_motor, calibrate_motor_position, stop, beep"
+            "move_motor, calibrate_motor_position, stop, beep"
         ),
     )
     duration_s: float | None = Field(
@@ -75,7 +68,10 @@ class SequenceStep(BaseModel):
     )
     motor_port: str | None = Field(
         default=None,
-        description="Port A–D for single-motor actions. Defaults to C when needed.",
+        description=(
+            "Port A–D. Required for move_motor. For turns, omit it to use whatever "
+            "turns the robot. Defaults to C for calibrate_motor_position."
+        ),
     )
 
 
@@ -92,19 +88,34 @@ def _motion_params(
     }
 
 
+def _valid_port(motor_port: str) -> str:
+    port = motor_port.strip().upper()
+    if port not in {"A", "B", "C", "D"}:
+        raise ValueError(f"Invalid motor port: {motor_port!r}")
+    return port
+
+
+def _turn_params(
+    motor_port: str | None,
+    speed_pct: float | int | None,
+    duration_s: float | None,
+) -> dict[str, Any]:
+    return {
+        "motor_port": _valid_port(motor_port) if motor_port else None,
+        **_motion_params(speed_pct, duration_s),
+    }
+
+
 def _single_motor_params(
     motor_port: str | None,
     speed_pct: float | int | None,
     duration_s: float | None,
-    *,
-    default_port: str = "C",
 ) -> dict[str, Any]:
+    if not motor_port:
+        raise ValueError("move_motor needs a motor_port: A, B, C or D")
     settings = get_runner().settings
-    port = (motor_port or default_port).strip().upper()
-    if port not in {"A", "B", "C", "D"}:
-        raise ValueError(f"Invalid motor port: {motor_port!r}")
     return {
-        "motor_port": port,
+        "motor_port": _valid_port(motor_port),
         "speed_pct": settings.clamp_speed(speed_pct),
         "duration_s": settings.clamp_duration(duration_s),
     }
@@ -112,15 +123,14 @@ def _single_motor_params(
 
 def _params_for_step(step: SequenceStep) -> dict[str, Any]:
     action = step.action
-    if action in _TANK_ACTIONS:
+    if action in {"move_forward", "move_backward"}:
         return _motion_params(step.speed_pct, step.duration_s)
-    if action in _SINGLE_MOTOR_ACTIONS:
+    if action in {"turn_left", "turn_right"}:
+        return _turn_params(step.motor_port, step.speed_pct, step.duration_s)
+    if action == "move_motor":
         return _single_motor_params(step.motor_port, step.speed_pct, step.duration_s)
     if action == "calibrate_motor_position":
-        port = (step.motor_port or "C").strip().upper()
-        if port not in {"A", "B", "C", "D"}:
-            raise ValueError(f"Invalid motor port: {step.motor_port!r}")
-        return {"motor_port": port}
+        return {"motor_port": _valid_port(step.motor_port or "C")}
     if action in {"stop", "beep"}:
         return {}
     raise ValueError(f"Unsupported sequence action: {action!r}")
@@ -253,12 +263,17 @@ def move_backward(
 
 @_robot_tool(
     name="turn_left",
-    description="Turn left by running a medium motor in reverse for a timed duration.",
+    description=(
+        "Turn the robot left for a timed duration. Finds what is plugged in: uses the "
+        "medium motor if there is one, otherwise turns the two drive wheels opposite ways."
+    ),
 )
 def turn_left(
     motor_port: str | None = Field(
         default=None,
-        description="Motor port letter A–D. Defaults to C if omitted.",
+        description=(
+            "Only set this to turn with one specific motor (A–D). Omit it otherwise."
+        ),
     ),
     duration_s: float | None = Field(
         default=None,
@@ -270,18 +285,23 @@ def turn_left(
     ),
 ) -> dict[str, Any]:
     return _run_drive(
-        "turn_left", _single_motor_params(motor_port, speed_pct, duration_s)
+        "turn_left", _turn_params(motor_port, speed_pct, duration_s)
     )
 
 
 @_robot_tool(
     name="turn_right",
-    description="Turn right by running a medium motor forward for a timed duration.",
+    description=(
+        "Turn the robot right for a timed duration. Finds what is plugged in: uses the "
+        "medium motor if there is one, otherwise turns the two drive wheels opposite ways."
+    ),
 )
 def turn_right(
     motor_port: str | None = Field(
         default=None,
-        description="Motor port letter A–D. Defaults to C if omitted.",
+        description=(
+            "Only set this to turn with one specific motor (A–D). Omit it otherwise."
+        ),
     ),
     duration_s: float | None = Field(
         default=None,
@@ -293,19 +313,19 @@ def turn_right(
     ),
 ) -> dict[str, Any]:
     return _run_drive(
-        "turn_right", _single_motor_params(motor_port, speed_pct, duration_s)
+        "turn_right", _turn_params(motor_port, speed_pct, duration_s)
     )
 
 
 @_robot_tool(
-    name="move_large_motor",
-    description="Run a large motor on a given port for a timed duration at a given speed percent.",
-)
-def move_large_motor(
-    motor_port: str | None = Field(
-        default=None,
-        description="Motor port letter A–D. Defaults to C if omitted.",
+    name="move_motor",
+    description=(
+        "Run the motor on one port for a timed duration. Works with any motor type. "
+        "If the port is empty, the error lists the motors that are connected."
     ),
+)
+def move_motor(
+    motor_port: str = Field(description="Motor port letter A–D."),
     duration_s: float | None = Field(
         default=None,
         description="Seconds to run (clamped to configured max). Uses default if omitted.",
@@ -316,32 +336,7 @@ def move_large_motor(
     ),
 ) -> dict[str, Any]:
     return _run_drive(
-        "move_large_motor",
-        _single_motor_params(motor_port, speed_pct, duration_s),
-    )
-
-
-@_robot_tool(
-    name="move_medium_motor",
-    description="Run a medium motor on a given port for a timed duration at a given speed percent.",
-)
-def move_medium_motor(
-    motor_port: str | None = Field(
-        default=None,
-        description="Motor port letter A–D. Defaults to C if omitted.",
-    ),
-    duration_s: float | None = Field(
-        default=None,
-        description="Seconds to run (clamped to configured max). Uses default if omitted.",
-    ),
-    speed_pct: int | None = Field(
-        default=None,
-        description="Speed percent 1–max (clamped). Uses default if omitted.",
-    ),
-) -> dict[str, Any]:
-    return _run_drive(
-        "move_medium_motor",
-        _single_motor_params(motor_port, speed_pct, duration_s),
+        "move_motor", _single_motor_params(motor_port, speed_pct, duration_s)
     )
 
 
@@ -358,9 +353,7 @@ def calibrate_motor_position(
         description="Motor port letter A–D. Defaults to C if omitted.",
     ),
 ) -> dict[str, Any]:
-    port = (motor_port or "C").strip().upper()
-    if port not in {"A", "B", "C", "D"}:
-        raise ValueError(f"Invalid motor port: {motor_port!r}")
+    port = _valid_port(motor_port or "C")
     runner = get_runner()
     result = runner.run_action("calibrate_motor_position", {"motor_port": port})
     raw = (result.get("stdout") or "").strip()

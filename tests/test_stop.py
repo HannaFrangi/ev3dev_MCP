@@ -1,34 +1,16 @@
 """`stop` has to win over whatever the robot is doing."""
 
-import json
 import threading
 import time
 
 import anyio
 import paramiko
 import pytest
-from mcp.shared.memory import create_connected_server_and_client_session
 
-from conftest import LARGE, MEDIUM
+from conftest import LARGE, MEDIUM, run_with_client
 from ev3_mcp import server, ssh_runner
 
 pytestmark = pytest.mark.usefixtures("runner")
-
-
-def run_with_client(scenario):
-    async def main():
-        async with create_connected_server_and_client_session(
-            server.mcp._mcp_server
-        ) as client:
-
-            async def call(tool, **arguments):
-                result = await client.call_tool(tool, arguments)
-                assert not result.isError, result.content
-                return json.loads(result.content[0].text)
-
-            await scenario(call)
-
-    anyio.run(main)
 
 
 async def until_event(brick, event):
@@ -68,7 +50,7 @@ def test_stop_halts_a_move_in_progress(brick):
 
 @pytest.mark.parametrize(
     "tool, port, driver",
-    [("move_large_motor", "A", LARGE), ("turn_left", "C", MEDIUM)],
+    [("move_motor", "A", LARGE), ("turn_left", "C", MEDIUM)],
 )
 def test_stop_halts_motors_outside_the_large_drive_pair(brick, tool, port, driver):
     brick.plug_in(port, driver)

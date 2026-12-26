@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -11,14 +12,34 @@ import time
 import uuid
 from pathlib import Path
 
+import anyio
 import paramiko
 import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
 
-from ev3_mcp import ssh_runner
+from ev3_mcp import server, ssh_runner
 from ev3_mcp.config import Settings
 
 FAKE_LIBRARY = Path(__file__).parent / "fake_brick"
-LARGE, MEDIUM = "lego-ev3-l-motor", "lego-ev3-m-motor"
+LARGE, MEDIUM, NXT = "lego-ev3-l-motor", "lego-ev3-m-motor", "lego-nxt-motor"
+
+
+def run_with_client(scenario):
+    """Run `scenario(call)`, where `await call(tool, **arguments)` goes through MCP."""
+
+    async def main():
+        async with create_connected_server_and_client_session(
+            server.mcp._mcp_server
+        ) as client:
+
+            async def call(tool, **arguments):
+                result = await client.call_tool(tool, arguments)
+                assert not result.isError, result.content
+                return json.loads(result.content[0].text)
+
+            await scenario(call)
+
+    anyio.run(main)
 
 
 class _Session(paramiko.ServerInterface):
@@ -59,7 +80,21 @@ class Brick:
 
     def plug_in(self, port: str, driver: str) -> None:
         (self.root / f"out{port}.until").write_text("0")
+        (self.root / f"out{port}.position").write_text("250")
         (self.root / f"out{port}.driver").write_text(driver)
+
+    def wire(self, **drivers: str) -> None:
+        """Unplug everything, then plug in e.g. A=LARGE, D=MEDIUM."""
+        for path in self.root.glob("out*"):
+            path.unlink()
+        for port, driver in drivers.items():
+            self.plug_in(port, driver)
+
+    def speeds(self) -> dict[str, int]:
+        """Signed speed of every motor that has run, by port letter."""
+        return {
+            path.stem[-1]: int(path.read_text()) for path in self.root.glob("out*.speed")
+        }
 
     def events(self) -> list[str]:
         path = self.root / "events"

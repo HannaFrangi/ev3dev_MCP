@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import threading
 import time
@@ -40,8 +41,7 @@ DRIVE_ACTIONS = frozenset(
         "move_backward",
         "turn_left",
         "turn_right",
-        "move_large_motor",
-        "move_medium_motor",
+        "move_motor",
     }
 )
 
@@ -385,6 +385,8 @@ class SSHRunner:
                 }
             else:
                 result = self._run_remote(action, code, lock_token)
+                if result["ok"] and action in DRIVE_ACTIONS:
+                    result.update(json.loads(result["stdout"]))
                 result["action"] = action
                 result["params"] = params
                 result["command"] = would_send

@@ -3,11 +3,13 @@ from ev3_chat.core.tools import ToolManager
 from ev3_chat.mcp_client import MCPClient
 
 EV3_SYSTEM_PROMPT = """You control a LEGO Mindstorms EV3 robot through MCP tools.
-Available tools: run_sequence, move_forward, move_backward, turn_left, turn_right, move_large_motor, move_medium_motor, calibrate_motor_position, stop, beep, list_connected_devices, robot_status.
+Available tools: run_sequence, move_forward, move_backward, turn_left, turn_right, move_motor, calibrate_motor_position, stop, beep, list_connected_devices, robot_status.
 
 For multi-step or complex requests (several moves/turns/beeps), call run_sequence ONCE with an ordered steps list instead of many separate tool calls.
 Example steps: [{"action":"move_forward","duration_s":10,"speed_pct":30},{"action":"turn_left"},{"action":"move_forward","duration_s":3},{"action":"stop"},{"action":"beep"}]
 Use single tools only for one simple action.
+When the user names a port (e.g. "turn motor A"), use move_motor. The robot detects what is plugged in, so never ask for the motor type.
+If a tool says a port is empty or the wiring is unclear, tell the user what is connected instead of guessing another port.
 Prefer the user's requested durations and speeds; otherwise use moderate defaults.
 Briefly confirm what ran after tool results.
 If dry-run is on, treat results as simulated success and say so briefly when relevant."""

@@ -46,7 +46,7 @@ Never commit a real `.env`.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `EV3_LEFT_MOTOR` / `EV3_RIGHT_MOTOR` | `B` / `C` | Tank drive ports |
+| `EV3_LEFT_MOTOR` / `EV3_RIGHT_MOTOR` | `B` / `C` | Preferred drive ports (see [Motor detection](#motor-detection)) |
 | `EV3_PYTHON_BIN` | `micropython` | Brick interpreter (`micropython` or `python3`) |
 | `EV3_DEFAULT_SPEED` / `EV3_MAX_SPEED` | `40` / `80` | Default and clamp for `speed_pct` |
 | `EV3_DEFAULT_DURATION` / `EV3_MAX_DURATION` | `1.0` / `5.0` | Default and clamp for `duration_s` |
@@ -99,7 +99,7 @@ uv run main.py /path/to/other_mcp_server.py
 
 **Tool calling:** the EV3 tools only work if the model/provider supports OpenAI-style `tools`. Prefer instruct models known for function calling; you can append `:fastest`, `:cheapest`, or a provider like `:groq` / `:together`.
 
-Smoke-test MCP only (no LLM required) — lists the 7 EV3 tools:
+Smoke-test MCP only (no LLM required) — lists the EV3 tools:
 
 ```bash
 uv run mcp_client.py
@@ -113,11 +113,24 @@ uv run python -c "from ev3_chat.mcp_client import main; import asyncio; asyncio.
 |------|----------|
 | `move_forward` | Both motors forward for `duration_s` / `speed_pct` |
 | `move_backward` | Same, reverse |
-| `turn_left` / `turn_right` | Differential turn |
+| `turn_left` / `turn_right` | Turn with the medium motor if there is one, otherwise with both wheels |
+| `move_motor` | Run the motor on one port, whatever type it is |
+| `run_sequence` | Run several actions in order as one plan |
+| `calibrate_motor_position` | Reset the position of the motor on a port to 0 |
 | `stop` | Stops every motor immediately, interrupting any move or sequence |
 | `beep` | Speaker beep |
 | `list_connected_devices` | Live motors/sensors on the brick (address, driver, mode) |
 | `robot_status` | Dry-run flag, SSH state, ports, busy, last error |
+
+### Motor detection
+
+Every motor action checks what is plugged in before it moves anything, and returns `motors_used`.
+
+- **One port** (`move_motor`): runs whatever motor is there.
+- **Driving**: uses `EV3_LEFT_MOTOR` and `EV3_RIGHT_MOTOR` if they hold the same type of motor. Otherwise it uses the only two large motors, with the lower letter on the left.
+- **Turning**: uses the medium motor. With no medium motor, it turns the drive wheels opposite ways.
+
+If a port is empty or the choice is unclear, nothing moves and the error lists the connected motors. Dry-run can't see the brick, so it skips detection.
 
 ## Client wiring
 
