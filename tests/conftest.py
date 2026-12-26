@@ -178,6 +178,7 @@ class Brick:
 
         process = subprocess.Popen(
             [self.shell, "-c", command],
+            bufsize=0,  # nothing left to flush if the process is killed
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
