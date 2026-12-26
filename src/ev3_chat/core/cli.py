@@ -187,7 +187,11 @@ class CliApp:
                 if not user_input.strip():
                     continue
 
-                response = await self._answer(user_input)
+                try:
+                    response = await self._answer(user_input)
+                except Exception as e:
+                    print(f"\nRequest failed: {e}\n")
+                    continue
                 if response is not None:
                     print(f"\nResponse:\n{response}\n")
 

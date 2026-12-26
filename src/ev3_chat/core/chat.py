@@ -29,7 +29,7 @@ class Chat:
     async def _process_query(self, query: str):
         self.messages.append({"role": "user", "content": query})
 
-    def _record_interruption(self) -> None:
+    def _end_early(self, reason: str) -> None:
         """Leave a history the API accepts and the model understands.
 
         The API rejects a history that has a tool call without an answer.
@@ -40,23 +40,21 @@ class Chat:
                     "role": "tool",
                     "tool_call_id": tool_call["id"],
                     "content": json.dumps(
-                        {"error": "Interrupted by the user. It may have partly run."}
+                        {"error": f"{reason} This action may have partly run."}
                     ),
                 }
             )
-        self.messages.append(
-            {
-                "role": "assistant",
-                "content": "The user interrupted this request to stop the robot.",
-            }
-        )
+        self.messages.append({"role": "assistant", "content": reason})
 
     async def run(self, query: str) -> str:
         """Answer a query, running tools as needed. Can be cancelled at any point."""
         try:
             return await self._run(query)
         except asyncio.CancelledError:
-            self._record_interruption()
+            self._end_early("The user interrupted this request to stop the robot.")
+            raise
+        except Exception:
+            self._end_early("This request failed before it was finished.")
             raise
 
     async def _run(self, query: str) -> str:
@@ -75,9 +73,8 @@ class Chat:
 
             self.openai_service.add_assistant_message(self.messages, message)
 
-            if choice.finish_reason == "tool_calls" or (
-                message.tool_calls and choice.finish_reason != "stop"
-            ):
+            # Not finish_reason: some providers report "stop" alongside tool calls.
+            if message.tool_calls:
                 text = self.openai_service.text_from_message(message)
                 if text:
                     print(text)

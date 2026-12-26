@@ -17,6 +17,7 @@ import paramiko
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from chat_harness import Chat, Model
 from ev3_mcp import server, ssh_runner
 from ev3_mcp.config import Settings
 
@@ -217,3 +218,19 @@ def runner(brick, monkeypatch):
     monkeypatch.setattr(ssh_runner, "_runner", runner)
     yield runner
     runner.close()
+
+
+@pytest.fixture
+def model():
+    model = Model()
+    yield model
+    model.server.shutdown()
+    model.server.server_close()
+
+
+@pytest.fixture
+def chat(brick, model):
+    chat = Chat(brick, model)
+    yield chat
+    print(f"Chat screen since the last key press:\n{chat.screen}")  # shown on failure
+    chat.close()
