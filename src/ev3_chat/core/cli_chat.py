@@ -1,3 +1,5 @@
+import json
+
 from mcp.types import Prompt
 
 from ev3_chat.core.chat import Chat
@@ -24,6 +26,16 @@ class CliChat(Chat):
     async def list_tool_names(self) -> list[str]:
         tools = await self.ev3_client.list_tools()
         return [t.name for t in tools]
+
+    async def stop_robot(self) -> None:
+        """Stop the robot now, without asking the model. Raises if that failed."""
+        result = await self.ev3_client.call_tool("stop", {})
+        text = result.content[0].text
+        if result.isError:
+            raise RuntimeError(text)
+        outcome = json.loads(text)
+        if not outcome["ok"]:
+            raise RuntimeError(outcome["error"])
 
     async def _process_query(self, query: str):
         prompt = f"""The user wants to control the EV3 robot:

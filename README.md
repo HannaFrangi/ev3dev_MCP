@@ -88,6 +88,8 @@ Optional extra MCP server scripts (same pattern as the reference cli_project):
 uv run main.py /path/to/other_mcp_server.py
 ```
 
+**Ctrl+C** while a command is running stops the robot, cancels the rest of the request, and returns to the prompt. If the robot can't be reached, the chat warns that it could not confirm the stop. At the prompt, Ctrl+C quits.
+
 ### Chat client env
 
 | Variable | Default | Purpose |

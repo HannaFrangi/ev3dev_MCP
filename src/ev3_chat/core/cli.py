@@ -1,3 +1,5 @@
+import asyncio
+import signal
 from typing import List, Optional
 
 from prompt_toolkit import PromptSession
@@ -123,7 +125,8 @@ class CliApp:
         await self.refresh_prompts()
         if self.tools:
             print(f"EV3 tools ready: {', '.join(self.tools)}")
-        print("Type a command (e.g. 'move forward') or Ctrl+C to quit.\n")
+        print("Type a command (e.g. 'move forward').")
+        print("Ctrl+C stops the robot while it is busy, or quits from this prompt.\n")
 
     async def refresh_tools(self):
         try:
@@ -141,6 +144,42 @@ class CliApp:
         except Exception as e:
             print(f"Error refreshing prompts: {e}")
 
+    async def _stop_robot(self) -> None:
+        print("\nStopping the robot... (Ctrl+C again to quit)")
+        try:
+            await self.agent.stop_robot()
+        except Exception as e:
+            print(f"WARNING: could not confirm that the robot stopped: {e}\n")
+        else:
+            print("Robot stopped.\n")
+
+    async def _answer(self, query: str) -> Optional[str]:
+        """Run a query. Ctrl+C cancels it and stops the robot; then this returns None."""
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(self.agent.run(query))
+        interrupted = False
+
+        def on_ctrl_c(*_):
+            nonlocal interrupted
+            interrupted = True
+            signal.signal(signal.SIGINT, previous_handler)  # a second press quits
+            loop.call_soon_threadsafe(task.cancel)
+
+        previous_handler = signal.signal(signal.SIGINT, on_ctrl_c)
+        response = None
+        try:
+            response = await task
+        except (asyncio.CancelledError, Exception):
+            if not interrupted:  # otherwise nothing may get in the way of the stop
+                raise
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+
+        # The query is cancelled first so the model cannot start another move after this.
+        if interrupted:
+            await self._stop_robot()
+        return response
+
     async def run(self):
         while True:
             try:
@@ -148,8 +187,9 @@ class CliApp:
                 if not user_input.strip():
                     continue
 
-                response = await self.agent.run(user_input)
-                print(f"\nResponse:\n{response}\n")
+                response = await self._answer(user_input)
+                if response is not None:
+                    print(f"\nResponse:\n{response}\n")
 
             except KeyboardInterrupt:
                 break

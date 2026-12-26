@@ -1,3 +1,6 @@
+import asyncio
+import json
+
 from ev3_chat.core.openai_service import OpenAIService
 from ev3_chat.core.tools import ToolManager
 from ev3_chat.mcp_client import MCPClient
@@ -26,16 +29,43 @@ class Chat:
     async def _process_query(self, query: str):
         self.messages.append({"role": "user", "content": query})
 
-    async def run(
-        self,
-        query: str,
-    ) -> str:
+    def _record_interruption(self) -> None:
+        """Leave a history the API accepts and the model understands.
+
+        The API rejects a history that has a tool call without an answer.
+        """
+        for tool_call in self.messages[-1].get("tool_calls", []):
+            self.messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call["id"],
+                    "content": json.dumps(
+                        {"error": "Interrupted by the user. It may have partly run."}
+                    ),
+                }
+            )
+        self.messages.append(
+            {
+                "role": "assistant",
+                "content": "The user interrupted this request to stop the robot.",
+            }
+        )
+
+    async def run(self, query: str) -> str:
+        """Answer a query, running tools as needed. Can be cancelled at any point."""
+        try:
+            return await self._run(query)
+        except asyncio.CancelledError:
+            self._record_interruption()
+            raise
+
+    async def _run(self, query: str) -> str:
         final_text_response = ""
 
         await self._process_query(query)
 
         while True:
-            response = self.openai_service.chat(
+            response = await self.openai_service.chat(
                 messages=self.messages,
                 system=EV3_SYSTEM_PROMPT,
                 tools=await ToolManager.get_all_tools(self.clients),
