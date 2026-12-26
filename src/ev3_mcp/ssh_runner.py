@@ -18,15 +18,18 @@ logger = logging.getLogger("ev3_mcp.ssh")
 DRIVE_SCRIPT_PATH = Path(__file__).resolve().parent / "robot_scripts" / "drive.py"
 
 
-def _remote_python_bootstrap(python_bin: str) -> str:
+def _remote_python_bootstrap(python_bin: str, tag: str | None = None) -> str:
     """Decode base64 on the brick, then exec.
 
     Avoids shell quoting/locale issues when shipping multi-line source over SSH.
     Defaults to micropython (faster load than CPython on EV3; same ev3dev2 API).
+    A tag is added as a comment, which makes the process findable by command line.
     """
+    comment = f"  # {tag}" if tag else ""
     return (
         f"{python_bin} -c "
-        "'import base64,sys; exec(base64.b64decode(sys.stdin.read()).decode(\"utf-8\"))'"
+        "'import base64,sys; exec(base64.b64decode(sys.stdin.read()).decode(\"utf-8\"))"
+        f"{comment}'"
     )
 
 
@@ -41,6 +44,19 @@ DRIVE_ACTIONS = frozenset(
         "move_medium_motor",
     }
 )
+
+
+# Tags drive processes on the brick so `stop` can find and kill them. Killing them
+# matters because a move that is still loading would otherwise start after the stop.
+DRIVE_PROCESS_TAG = "ev3_mcp_drive"
+
+BUSY_MESSAGE = (
+    "Robot is busy with another drive command; retry after it finishes or call stop"
+)
+
+# What paramiko reports when a command ends without an exit status: the link was
+# lost, or the process was killed.
+NO_EXIT_STATUS = -1
 
 
 class RobotBusyError(RuntimeError):
@@ -72,16 +88,21 @@ class SSHRunner:
             return self._lock_generation
 
     def release_drive_lock(self, token: int) -> None:
-        """Release only if this caller still owns the lock (stop may have cleared it)."""
+        """Release only if this caller still owns the lock (stop may have taken it)."""
         with self._busy_lock:
             if self._busy and self._lock_generation == token:
                 self._busy = False
 
-    def clear_drive_lock(self) -> None:
-        """Force-clear after stop (preempting path); invalidates in-flight owners."""
+    def preempt_drive_lock(self) -> int:
+        """Take the drive lock from whoever holds it; their action counts as stopped."""
         with self._busy_lock:
-            self._busy = False
+            self._busy = True
             self._lock_generation += 1
+            return self._lock_generation
+
+    def _owns_drive_lock(self, token: int) -> bool:
+        with self._busy_lock:
+            return self._lock_generation == token
 
     @property
     def busy(self) -> bool:
@@ -186,18 +207,24 @@ class SSHRunner:
         if not self.connected:
             self.connect()
 
-    def _reconnect_once(self) -> None:
-        logger.warning("SSH connection lost; reconnecting once")
+    def _discard_connection(self, client: paramiko.SSHClient | None) -> None:
+        """Drop a failed connection, unless another thread has already replaced it."""
+        logger.warning("SSH connection lost")
         with self._connect_lock:
-            self._close_unlocked()
-            self._client = self._open_client()
-            self._connected_at = time.time()
-            self._last_error = None
+            if self._client is client:
+                self._close_unlocked()
 
     # --- remote execution -------------------------------------------------
 
-    def _bootstrap(self) -> str:
-        return _remote_python_bootstrap(self.settings.python_bin)
+    def _bootstrap(self, action: str) -> str:
+        if action in DRIVE_ACTIONS:
+            return _remote_python_bootstrap(self.settings.python_bin, DRIVE_PROCESS_TAG)
+        bootstrap = _remote_python_bootstrap(self.settings.python_bin)
+        if action == "stop":
+            # The brackets keep the pattern from matching the shell that runs pkill.
+            pattern = f"[{DRIVE_PROCESS_TAG[0]}]{DRIVE_PROCESS_TAG[1:]}"
+            return f"pkill -f '{pattern}'; {bootstrap}"
+        return bootstrap
 
     def _load_drive_source(self) -> str:
         return DRIVE_SCRIPT_PATH.read_text(encoding="utf-8")
@@ -216,33 +243,61 @@ class SSHRunner:
         """ASCII base64 of UTF-8 source for the remote bootstrap."""
         return base64.b64encode(code.encode("utf-8")).decode("ascii")
 
-    def _exec_python(self, code: str) -> tuple[str, str, int]:
-        assert self._client is not None
-        payload = self._encode_remote_payload(code)
-        stdin, stdout, stderr = self._client.exec_command(
-            self._bootstrap(),
-            timeout=60,
-        )
-        stdin.write(payload)
-        stdin.channel.shutdown_write()
-        out = stdout.read().decode("utf-8", errors="replace")
-        err = stderr.read().decode("utf-8", errors="replace")
-        exit_status = stdout.channel.recv_exit_status()
-        return out, err, exit_status
+    def _send(
+        self, stdin: paramiko.ChannelStdinFile, code: str, lock_token: int | None
+    ) -> bool:
+        """Hand the script to the waiting process, unless stop came first.
 
-    def _run_remote(self, code: str) -> dict[str, Any]:
-        self.ensure_connected()
-        try:
-            out, err, exit_status = self._exec_python(code)
-        except Exception as first_exc:
-            # Connection dropped — reconnect once and retry
-            self._last_error = str(first_exc)
+        The process does nothing until it has the whole script. Checking and sending
+        under the lock means stop either prevents the send or finds a process to kill.
+        """
+        with self._busy_lock:
+            if lock_token is not None and self._lock_generation != lock_token:
+                return False
+            stdin.write(self._encode_remote_payload(code))
+            stdin.channel.shutdown_write()
+            return True
+
+    def _run_remote(
+        self, action: str, code: str, lock_token: int | None
+    ) -> dict[str, Any]:
+        """Run the script on the brick, reconnecting and retrying once if the link fails.
+
+        A move is only retried if the script was never sent. After that the robot may
+        already have moved, and sending it again could move it twice.
+        """
+        for retry_allowed in (True, False):
+            self.ensure_connected()
+            client = self._client
+            may_have_run = False
             try:
-                self._reconnect_once()
-                out, err, exit_status = self._exec_python(code)
-            except Exception as retry_exc:
-                self._last_error = str(retry_exc)
-                raise
+                if client is None:
+                    raise ConnectionError("SSH connection lost")
+                stdin, stdout, stderr = client.exec_command(
+                    self._bootstrap(action), timeout=60
+                )
+                may_have_run = True
+                if not self._send(stdin, code, lock_token):
+                    stdin.channel.close()
+                    return self._stopped_result(action)
+                out = stdout.read().decode("utf-8", errors="replace")
+                err = stderr.read().decode("utf-8", errors="replace")
+                exit_status = stdout.channel.recv_exit_status()
+                if exit_status == NO_EXIT_STATUS:
+                    raise ConnectionError(f"{action} ended without reporting a result")
+                break
+            except Exception as exc:
+                if lock_token is not None and not self._owns_drive_lock(lock_token):
+                    return self._stopped_result(action)
+                self._discard_connection(client)
+                self._last_error = str(exc) or type(exc).__name__
+                if may_have_run and action in DRIVE_ACTIONS:
+                    return self._outcome_unknown_result(action)
+                if not retry_allowed:
+                    raise
+
+        if lock_token is not None and not self._owns_drive_lock(lock_token):
+            return self._stopped_result(action)
 
         if exit_status != 0:
             self._last_error = err.strip() or f"remote {self.settings.python_bin} exited {exit_status}"
@@ -264,31 +319,55 @@ class SSHRunner:
             "exit_status": exit_status,
         }
 
+    @staticmethod
+    def _stopped_result(action: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "stopped": True,
+            "error": f"{action} was interrupted by stop",
+        }
+
+    def _outcome_unknown_result(self, action: str) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "dry_run": False,
+            "outcome_unknown": True,
+            "error": (
+                f"Lost contact with the brick after sending {action} "
+                f"({self._last_error}). It may have run, so it was not sent again. "
+                "Check where the robot is before repeating it."
+            ),
+        }
+
     def run_action(
         self,
         action: str,
         params: dict[str, Any] | None = None,
         *,
         bypass_lock: bool = False,
+        lock_token: int | None = None,
     ) -> dict[str, Any]:
-        """Run a named drive.py action on the brick (or dry-run)."""
+        """Run a named drive.py action on the brick (or dry-run).
+
+        bypass_lock takes the drive lock from whoever holds it (used by stop).
+        lock_token runs the action under a lock the caller already holds.
+        """
         params = dict(params or {})
         code = self.build_remote_python(action, params)
-        bootstrap = self._bootstrap()
+        bootstrap = self._bootstrap(action)
         would_send = (
             f"{bootstrap}  # stdin: base64({len(code)} bytes source)\n"
             f"# decoded source begins\n{code}"
         )
 
-        is_drive = action in DRIVE_ACTIONS
-        lock_token: int | None = None
-
-        if is_drive and not bypass_lock:
-            lock_token = self.try_acquire_drive_lock()
-            if lock_token is None:
-                raise RobotBusyError(
-                    "Robot is busy with another drive command; retry after it finishes or call stop"
-                )
+        acquired: int | None = None
+        if bypass_lock:
+            acquired = self.preempt_drive_lock()
+        elif lock_token is None and action in DRIVE_ACTIONS:
+            acquired = lock_token = self.try_acquire_drive_lock()
+            if acquired is None:
+                raise RobotBusyError(BUSY_MESSAGE)
 
         try:
             if self.settings.dry_run:
@@ -305,19 +384,15 @@ class SSHRunner:
                     "exit_status": 0,
                 }
             else:
-                result = self._run_remote(code)
+                result = self._run_remote(action, code, lock_token)
                 result["action"] = action
                 result["params"] = params
                 result["command"] = would_send
 
-            if bypass_lock:
-                # stop preempts: clear any in-flight drive lock
-                self.clear_drive_lock()
-
             return result
         finally:
-            if lock_token is not None:
-                self.release_drive_lock(lock_token)
+            if acquired is not None:
+                self.release_drive_lock(acquired)
 
     def status(self) -> dict[str, Any]:
         dry = self.settings.dry_run
@@ -358,10 +433,12 @@ class SSHRunner:
 
 
 _runner: SSHRunner | None = None
+_runner_lock = threading.Lock()
 
 
 def get_runner() -> SSHRunner:
     global _runner
-    if _runner is None:
-        _runner = SSHRunner()
-    return _runner
+    with _runner_lock:
+        if _runner is None:
+            _runner = SSHRunner()
+        return _runner

@@ -72,9 +72,18 @@ def turn_right(motor_port="C", speed_pct=40, duration_s=1.0):
     motor.on_for_seconds(SpeedPercent(speed_pct), duration_s)
 
 
-def stop(left_port="B", right_port="C"):
-    tank = _tank(left_port, right_port)
-    tank.off(brake=True)
+def stop():
+    """Stop every connected motor, whatever its type or port."""
+    from ev3dev2.motor import list_motors
+
+    failed = []
+    for motor in list_motors():
+        try:
+            motor.off(brake=True)
+        except Exception as exc:
+            failed.append("{}: {}".format(motor.address, exc))
+    if failed:
+        raise RuntimeError("Could not stop " + ", ".join(failed))
 
 
 def beep():

@@ -51,7 +51,11 @@ Never commit a real `.env`.
 | `EV3_DEFAULT_SPEED` / `EV3_MAX_SPEED` | `40` / `80` | Default and clamp for `speed_pct` |
 | `EV3_DEFAULT_DURATION` / `EV3_MAX_DURATION` | `1.0` / `5.0` | Default and clamp for `duration_s` |
 
-Drive tools use **timed** `on_for_seconds` runs (not infinite spin). Concurrent drive calls are **rejected as busy**; `stop` bypasses the lock and clears it.
+Drive tools use **timed** `on_for_seconds` runs (not infinite spin). Concurrent drive calls are **rejected as busy**, including while a `run_sequence` is in progress.
+
+`stop` interrupts whatever is running: it kills the drive process on the brick, stops every connected motor, and cancels the rest of a sequence. The interrupted call returns `stopped: true`.
+
+If the connection is lost after a move was sent, the move is **not sent again**, because the robot may already have moved. The call returns `outcome_unknown: true`.
 
 ## Run the MCP server
 
@@ -110,7 +114,7 @@ uv run python -c "from ev3_chat.mcp_client import main; import asyncio; asyncio.
 | `move_forward` | Both motors forward for `duration_s` / `speed_pct` |
 | `move_backward` | Same, reverse |
 | `turn_left` / `turn_right` | Differential turn |
-| `stop` | Immediate stop — bypasses command lock |
+| `stop` | Stops every motor immediately, interrupting any move or sequence |
 | `beep` | Speaker beep |
 | `list_connected_devices` | Live motors/sensors on the brick (address, driver, mode) |
 | `robot_status` | Dry-run flag, SSH state, ports, busy, last error |
@@ -152,6 +156,14 @@ The MCP process must run on a machine that can SSH to the EV3 (typically your Ma
 | `src/ev3_chat/` | CLI chat client (`mcp_client`, `core/*`, `main`) |
 | `main.py` | Thin entry → `ev3_chat.main` (`uv run main.py`) |
 | `mcp_client.py` | Thin smoke-test entry (list tools, no LLM) |
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+No brick needed: the tests run the real SSH code against a pretend EV3 on localhost (`tests/conftest.py`).
 
 ## Out of scope (v2)
 

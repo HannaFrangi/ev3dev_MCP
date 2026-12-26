@@ -2,19 +2,43 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
+from collections.abc import Callable
 from typing import Any, Literal
 
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
 
-from ev3_mcp.ssh_runner import RobotBusyError, get_runner
+from ev3_mcp.ssh_runner import BUSY_MESSAGE, RobotBusyError, get_runner
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("ev3_mcp")
 
 mcp = FastMCP("EV3MCP", log_level="ERROR")
+
+
+def _robot_tool(name: str, description: str) -> Callable[[Callable], Callable]:
+    """Register a blocking function as a tool that runs in a worker thread.
+
+    FastMCP runs plain functions on its event loop, so a five second move would keep
+    the server from even reading a `stop` request until the move was over.
+    """
+
+    def register(function: Callable) -> Callable:
+        @mcp.tool(name=name, description=description)
+        @functools.wraps(function)
+        async def run_in_thread(**arguments: Any) -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(
+                functools.partial(function, **arguments)
+            )
+
+        return function
+
+    return register
+
 
 SequenceAction = Literal[
     "move_forward",
@@ -86,33 +110,19 @@ def _single_motor_params(
     }
 
 
-def _stop_params() -> dict[str, Any]:
-    settings = get_runner().settings
-    return {
-        "left_port": settings.left_motor,
-        "right_port": settings.right_motor,
-    }
-
-
-def _params_for_step(step: SequenceStep) -> tuple[dict[str, Any], bool]:
-    """Return (params, bypass_lock) for a sequence step."""
+def _params_for_step(step: SequenceStep) -> dict[str, Any]:
     action = step.action
     if action in _TANK_ACTIONS:
-        return _motion_params(step.speed_pct, step.duration_s), False
+        return _motion_params(step.speed_pct, step.duration_s)
     if action in _SINGLE_MOTOR_ACTIONS:
-        return (
-            _single_motor_params(step.motor_port, step.speed_pct, step.duration_s),
-            False,
-        )
+        return _single_motor_params(step.motor_port, step.speed_pct, step.duration_s)
     if action == "calibrate_motor_position":
         port = (step.motor_port or "C").strip().upper()
         if port not in {"A", "B", "C", "D"}:
             raise ValueError(f"Invalid motor port: {step.motor_port!r}")
-        return {"motor_port": port}, False
-    if action == "stop":
-        return _stop_params(), True
-    if action == "beep":
-        return {}, False
+        return {"motor_port": port}
+    if action in {"stop", "beep"}:
+        return {}
     raise ValueError(f"Unsupported sequence action: {action!r}")
 
 
@@ -131,23 +141,7 @@ def _run_drive(action: str, params: dict[str, Any]) -> dict[str, Any]:
         }
 
 
-def _run_step(step: SequenceStep) -> dict[str, Any]:
-    params, bypass_lock = _params_for_step(step)
-    runner = get_runner()
-    try:
-        return runner.run_action(step.action, params, bypass_lock=bypass_lock)
-    except RobotBusyError as exc:
-        return {
-            "ok": False,
-            "busy": True,
-            "dry_run": runner.settings.dry_run,
-            "action": step.action,
-            "params": params,
-            "error": str(exc),
-        }
-
-
-@mcp.tool(
+@_robot_tool(
     name="move_forward",
     description="Drive the EV3 tank motors forward for a timed duration at a given speed percent.",
 )
@@ -164,12 +158,13 @@ def move_forward(
     return _run_drive("move_forward", _motion_params(speed_pct, duration_s))
 
 
-@mcp.tool(
+@_robot_tool(
     name="run_sequence",
     description=(
         "Run multiple EV3 actions in order as one plan. Prefer this for complex tasks "
         "with several steps (e.g. move, turn, move, stop, beep). "
-        "Each step waits for the previous one to finish."
+        "Each step waits for the previous one to finish. "
+        "Calling stop cancels the steps that are left."
     ),
 )
 def run_sequence(
@@ -184,32 +179,52 @@ def run_sequence(
     ),
     stop_on_error: bool = Field(
         default=True,
-        description="If true, abort the remaining steps when one fails.",
+        description=(
+            "If true, abort the remaining steps when one fails. Losing contact with "
+            "the brick during a move always aborts them."
+        ),
     ),
 ) -> dict[str, Any]:
     if not steps:
         return {"ok": False, "error": "steps must be a non-empty list", "results": []}
 
+    # Hold the lock for the whole sequence so nothing else can move the robot between
+    # steps, and so stop can cancel every step that is left by taking the lock.
+    runner = get_runner()
+    if steps[0].action == "stop":
+        lock_token = runner.preempt_drive_lock()
+    else:
+        lock_token = runner.try_acquire_drive_lock()
+        if lock_token is None:
+            return {"ok": False, "busy": True, "error": BUSY_MESSAGE, "results": []}
+
     results: list[dict[str, Any]] = []
-    for index, step in enumerate(steps):
-        try:
-            result = _run_step(step)
-        except ValueError as exc:
-            result = {
-                "ok": False,
-                "action": step.action,
-                "error": str(exc),
-            }
-        result["step_index"] = index
-        results.append(result)
-        if stop_on_error and not result.get("ok", False):
-            return {
-                "ok": False,
-                "stopped_at": index,
-                "completed": index,
-                "total": len(steps),
-                "results": results,
-            }
+    try:
+        for index, step in enumerate(steps):
+            try:
+                result = runner.run_action(
+                    step.action, _params_for_step(step), lock_token=lock_token
+                )
+            except ValueError as exc:
+                result = {
+                    "ok": False,
+                    "action": step.action,
+                    "error": str(exc),
+                }
+            result["step_index"] = index
+            results.append(result)
+
+            must_end = result.get("stopped") or result.get("outcome_unknown")
+            if must_end or (stop_on_error and not result.get("ok", False)):
+                return {
+                    "ok": False,
+                    "stopped_at": index,
+                    "completed": index,
+                    "total": len(steps),
+                    "results": results,
+                }
+    finally:
+        runner.release_drive_lock(lock_token)
 
     return {
         "ok": all(r.get("ok", False) for r in results),
@@ -219,7 +234,7 @@ def run_sequence(
     }
 
 
-@mcp.tool(
+@_robot_tool(
     name="move_backward",
     description="Drive the EV3 tank motors backward for a timed duration at a given speed percent.",
 )
@@ -236,7 +251,7 @@ def move_backward(
     return _run_drive("move_backward", _motion_params(speed_pct, duration_s))
 
 
-@mcp.tool(
+@_robot_tool(
     name="turn_left",
     description="Turn left by running a medium motor in reverse for a timed duration.",
 )
@@ -259,7 +274,7 @@ def turn_left(
     )
 
 
-@mcp.tool(
+@_robot_tool(
     name="turn_right",
     description="Turn right by running a medium motor forward for a timed duration.",
 )
@@ -282,7 +297,7 @@ def turn_right(
     )
 
 
-@mcp.tool(
+@_robot_tool(
     name="move_large_motor",
     description="Run a large motor on a given port for a timed duration at a given speed percent.",
 )
@@ -306,7 +321,7 @@ def move_large_motor(
     )
 
 
-@mcp.tool(
+@_robot_tool(
     name="move_medium_motor",
     description="Run a medium motor on a given port for a timed duration at a given speed percent.",
 )
@@ -330,7 +345,7 @@ def move_medium_motor(
     )
 
 
-@mcp.tool(
+@_robot_tool(
     name="calibrate_motor_position",
     description=(
         "Reset a motor's tacho encoder so its position reads as 0. "
@@ -359,16 +374,18 @@ def calibrate_motor_position(
     return result
 
 
-@mcp.tool(
+@_robot_tool(
     name="stop",
-    description="Immediately stop both drive motors. Bypasses the command lock (safety fast path).",
+    description=(
+        "Immediately stop every motor, interrupting any move or sequence in progress."
+    ),
 )
 def stop() -> dict[str, Any]:
     runner = get_runner()
-    return runner.run_action("stop", _stop_params(), bypass_lock=True)
+    return runner.run_action("stop", bypass_lock=True)
 
 
-@mcp.tool(
+@_robot_tool(
     name="beep",
     description="Play a short confirmation beep on the EV3 speaker.",
 )
@@ -377,7 +394,7 @@ def beep() -> dict[str, Any]:
     return runner.run_action("beep", {})
 
 
-@mcp.tool(
+@_robot_tool(
     name="list_connected_devices",
     description=(
         "List motors and sensors currently connected to the EV3 "
@@ -398,7 +415,7 @@ def list_connected_devices() -> dict[str, Any]:
     return result
 
 
-@mcp.tool(
+@_robot_tool(
     name="robot_status",
     description="Report dry-run flag, SSH connection state, motor ports, busy flag, and last error.",
 )
